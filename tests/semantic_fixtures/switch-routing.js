@@ -16,12 +16,29 @@ function fallthrough(kind) {
   }
   return result;
 }
+function assignRoute(input, events) {
+  function take(label, result) {
+    events[events.length] = label;
+    return result;
+  }
+  let result;
+  switch (input) {
+    case 1: result = take("number", null); break;
+    case "1":
+    case "alias": result = take("string", undefined); break;
+    default: result = take("fallback", false);
+  }
+  return [typeof result, result];
+}
 function run() {
   const results = [];
   const inputs = ["add", "done", "list", "other", 1, null];
   for (let index = 0; index < inputs.length; index++) {
     results[index] = [route(inputs[index]), fallthrough(inputs[index])];
   }
-  return results;
+  const events = [];
+  const selected = [assignRoute(1, events), assignRoute("1", events),
+    assignRoute("alias", events), assignRoute({}, events)];
+  return [results, selected, events];
 }
 globalThis.__semantic_result = run();

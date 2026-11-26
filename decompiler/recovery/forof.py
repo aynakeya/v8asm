@@ -58,8 +58,9 @@ def _recover_for_of(lines: List[str]) -> List[str]:
         return lines
 
     body = lines[while_idx + 1 : while_end]
-    next_call_a = f"ACCU = {next_reg}.call({iter_reg})"
-    next_call_b = re.compile(rf"^(r\d+) = {re.escape(next_reg)}\.call\({re.escape(iter_reg)}\)$")
+    next_call = f"__v8_call({next_reg}, {iter_reg})"
+    next_call_a = f"ACCU = {next_call}"
+    next_call_b = re.compile(rf"^(r\d+) = {re.escape(next_call)}$")
     result_reg = None
     for body_index, line in enumerate(body):
         s = line.strip()

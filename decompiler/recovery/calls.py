@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import List, Optional
 
-from .common import _extract_indent
+from .common import _extract_indent, code_tokens, is_first_evaluated_expression
 
 
 SIMPLE_BOUND_RECEIVER = (
@@ -11,11 +11,7 @@ SIMPLE_BOUND_RECEIVER = (
     r"(?:context_slot|script_context)\[\d+\])"
 )
 SIMPLE_BOUND_RECEIVER_RE = re.compile(rf"^{SIMPLE_BOUND_RECEIVER}$")
-DIRECT_BOUND_CALL_RE = re.compile(
-    r"(?<![A-Za-z0-9_$\.\]])"
-    rf"(?P<receiver>{SIMPLE_BOUND_RECEIVER})"
-    r"\.(?P<method>[A-Za-z_$][A-Za-z0-9_$]*)\.call\("
-)
+BOUND_CALL_RE = re.compile(r"(?<![\w$.])__v8_call\(")
 
 
 def _member_receiver(member: str) -> Optional[str]:
@@ -105,47 +101,6 @@ def _matching_parenthesis(text: str, open_index: int) -> Optional[int]:
     return None
 
 
-def _call_is_first_evaluated_expression(prefix: str) -> bool:
-    remaining = prefix.strip()
-    if remaining in {"return", "throw"}:
-        return True
-    control = re.match(r"^(?:if|while)\s*\(\s*(.*)$", remaining)
-    if control:
-        remaining = control.group(1)
-    else:
-        terminal = re.match(r"^(?:return|throw)\s+(.*)$", remaining)
-        if terminal:
-            remaining = terminal.group(1)
-        else:
-            assignment = re.match(
-                r"^[A-Za-z_$][A-Za-z0-9_$]*"
-                r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]+\])*"
-                r"\s*=(?!=)\s*(.*)$",
-                remaining,
-            )
-            if assignment:
-                remaining = assignment.group(1)
-
-    wrappers = ("truthy", "isNullish", "String", "Boolean")
-    while remaining:
-        remaining = remaining.lstrip()
-        if remaining.startswith(("(", "!", "~")):
-            remaining = remaining[1:]
-            continue
-        wrapper = next(
-            (
-                name
-                for name in wrappers
-                if re.match(rf"^{name}\s*\(", remaining)
-            ),
-            None,
-        )
-        if wrapper is None:
-            return False
-        remaining = re.sub(rf"^{wrapper}\s*\(", "", remaining, count=1)
-    return True
-
-
 def _rewrite_adjacent_bound_call(
     line: str,
     callee: str,
@@ -153,9 +108,9 @@ def _rewrite_adjacent_bound_call(
     receiver: str,
 ) -> Optional[str]:
     stripped = line.strip()
-    call_uses = list(
-        re.finditer(rf"\b{re.escape(callee)}\.call\(", stripped)
-    )
+    tokens = code_tokens(stripped)
+    call_uses = [match for match in BOUND_CALL_RE.finditer(tokens)
+                 if tokens.startswith(f"{callee},", match.end())]
     if len(call_uses) != 1:
         return None
     call_start = call_uses[0].start()
@@ -167,21 +122,18 @@ def _rewrite_adjacent_bound_call(
         usage_text = usage_text[self_assignment.end() :]
     if len(re.findall(rf"\b{re.escape(callee)}\b", usage_text)) != 1:
         return None
-    call_prefix = f"{callee}.call("
-    if not stripped.startswith(call_prefix, call_start):
-        return None
-    if not _call_is_first_evaluated_expression(stripped[:call_start]):
+    if not is_first_evaluated_expression(stripped[:call_start]):
         return None
 
-    open_index = call_start + len(call_prefix) - 1
+    open_index = call_uses[0].end() - 1
     close_index = _matching_parenthesis(stripped, open_index)
     if close_index is None:
         return None
     args = _split_call_args(stripped[open_index + 1 : close_index])
-    if not args or args[0] != receiver:
+    if not args or args[:2] != [callee, receiver]:
         return None
 
-    direct_args = ", ".join(args[1:])
+    direct_args = ", ".join(args[2:])
     direct_call = f"{member}({direct_args})" if direct_args else f"{member}()"
     rewritten = stripped[:call_start] + direct_call + stripped[close_index + 1 :]
     return f"{_extract_indent(line)}{rewritten}"
@@ -253,152 +205,30 @@ def _fold_adjacent_bound_method_calls(lines: List[str]) -> List[str]:
     return out
 
 
-def _rewrite_direct_bound_method_calls(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    for line in lines:
-        rewritten = line
-        search_start = 0
-        while match := DIRECT_BOUND_CALL_RE.search(rewritten, search_start):
-            open_index = match.end() - 1
-            close_index = _matching_parenthesis(rewritten, open_index)
-            if close_index is None:
-                break
-            args = _split_call_args(rewritten[open_index + 1 : close_index])
-            receiver = match.group("receiver")
-            if not args or args[0] != receiver:
-                search_start = close_index + 1
+def _rewrite_call_expr(line: str) -> str:
+    if "__v8_call(" not in line:
+        return line
+    start = 0
+    while match := BOUND_CALL_RE.search(code_tokens(line), start):
+        start = match.end()
+        end = _matching_parenthesis(line, start - 1)
+        if end is None:
+            break
+        args = _split_call_args(line[start:end])
+        if args is None or len(args) < 2:
+            continue
+        callee, receiver, *arguments = args
+        if receiver == "undefined":
+            if callee == "eval" or not re.fullmatch(r"[A-Za-z_$][\w$]*", callee):
                 continue
-            call_args = ", ".join(args[1:])
-            direct_call = f"{receiver}.{match.group('method')}({call_args})"
-            rewritten = (
-                rewritten[: match.start()]
-                + direct_call
-                + rewritten[close_index + 1 :]
-            )
-            search_start = match.start() + len(direct_call)
-        out.append(rewritten)
-    return out
-
-
-def _split_wrapped_binary_expr(expr: str) -> Optional[tuple[str, str, str]]:
-    expr = expr.strip()
-    if not (expr.startswith("(") and expr.endswith(")")):
-        return None
-    inner = expr[1:-1].strip()
-    depth = 0
-    quote: Optional[str] = None
-    escaped = False
-    operators = (" === ", " !== ", " >= ", " <= ", " + ", " - ", " * ", " / ", " % ")
-
-    for idx, char in enumerate(inner):
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
+        elif (_member_receiver(callee) != receiver
+              or not SIMPLE_BOUND_RECEIVER_RE.fullmatch(receiver)):
             continue
-        if char in {"'", '"'}:
-            quote = char
-            continue
-        if char in "([{":
-            depth += 1
-            continue
-        if char in ")]}":
-            depth -= 1
-            if depth < 0:
-                return None
-            continue
-        if depth != 0:
-            continue
-        for op in operators:
-            if inner.startswith(op, idx):
-                lhs = inner[:idx].strip()
-                rhs = inner[idx + len(op) :].strip()
-                if lhs and rhs:
-                    return lhs, op.strip(), rhs
-    return None
-
-
-def _rewrite_call_expr(expr: str) -> str:
-    outer = re.match(r"^String\((.+)\)$", expr.strip())
-    if outer:
-        inner = outer.group(1).strip()
-        rewritten_inner = _rewrite_call_expr(inner)
-        if rewritten_inner != inner:
-            return f"String({rewritten_inner})"
-
-    binary = _split_wrapped_binary_expr(expr)
-    if binary:
-        lhs, op, rhs = binary
-        rewritten_lhs = _rewrite_call_expr(lhs)
-        rewritten_rhs = _rewrite_call_expr(rhs)
-        if rewritten_lhs != lhs or rewritten_rhs != rhs:
-            return f"({rewritten_lhs} {op} {rewritten_rhs})"
-
-    match = re.match(r"^(.+)\.call\((.*)\)$", expr.strip())
-    if not match:
-        return expr
-    callee = match.group(1).strip()
-    arg_text = match.group(2).strip()
-    if not arg_text:
-        return expr
-
-    args = _split_call_args(arg_text)
-    if not args:
-        return expr
-    receiver = args[0]
-    call_args = ", ".join(args[1:])
-    if receiver == "undefined" and re.fullmatch(
-        r"[A-Za-z_$][A-Za-z0-9_$]*|r\d+",
-        callee,
-    ):
-        return f"{callee}({call_args})" if call_args else f"{callee}()"
-    member_receiver = _member_receiver(callee)
-    if (
-        member_receiver != receiver
-        or not SIMPLE_BOUND_RECEIVER_RE.fullmatch(receiver)
-    ):
-        return expr
-    return f"{callee}({call_args})" if call_args else f"{callee}()"
+        direct = f"{callee}({', '.join(arguments)})"
+        line = line[:match.start()] + direct + line[end + 1:]
+        start = match.start() + len(callee) + 1
+    return line
 
 
 def _rewrite_bound_method_calls(lines: List[str]) -> List[str]:
-    out: List[str] = []
-
-    for line in lines:
-        stripped = line.strip()
-        indent = _extract_indent(line)
-
-        m_assign = re.match(
-            r"^([A-Za-z_$][A-Za-z0-9_$]*"
-            r"(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]+\])*)"
-            r"\s*=(?!=)\s*(.+)$",
-            stripped,
-        )
-        if m_assign:
-            lhs, expr = m_assign.groups()
-            expr = _rewrite_call_expr(expr.strip())
-            out.append(f"{indent}{lhs} = {expr}")
-            continue
-
-        m_return = re.match(r"^return\s+(.+)$", stripped)
-        if m_return:
-            expr = _rewrite_call_expr(m_return.group(1).strip())
-            out.append(f"{indent}return {expr}")
-            continue
-
-        m_compound = re.match(r"^(.+?\s*[+\-*/%]=)\s*(.+)$", stripped)
-        if m_compound:
-            lhs, expr = m_compound.groups()
-            out.append(
-                f"{indent}{lhs} "
-                f"{_rewrite_call_expr(expr.strip())}"
-            )
-            continue
-
-        rewritten = _rewrite_call_expr(stripped)
-        out.append(f"{indent}{rewritten}" if rewritten != stripped else line)
-
-    return out
+    return [_rewrite_call_expr(line) for line in lines]

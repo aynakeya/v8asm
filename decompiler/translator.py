@@ -567,7 +567,7 @@ class InstructionTranslator:
         if receiver == "undefined":
             return f"ACCU = {callee}({arg_text})"
         method_args = ", ".join([receiver] + spread_args)
-        return f"ACCU = {callee}.call({method_args})"
+        return f"ACCU = __v8_call({callee}, {method_args})"
 
     def _op_CallProperty0(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 3)
@@ -575,7 +575,7 @@ class InstructionTranslator:
             return "ACCU = callProperty(?, receiver=?)"
         callee = self._reg_name(args[0])
         receiver = self._reg_name(args[1])
-        return f"ACCU = {callee}.call({receiver})"
+        return f"ACCU = __v8_call({callee}, {receiver})"
 
     def _op_CallProperty2(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 5)
@@ -585,7 +585,7 @@ class InstructionTranslator:
         receiver = self._reg_name(args[1])
         arg1 = self._reg_name(args[2])
         arg2 = self._reg_name(args[3])
-        return f"ACCU = {callee}.call({receiver}, {arg1}, {arg2})"
+        return f"ACCU = __v8_call({callee}, {receiver}, {arg1}, {arg2})"
 
     def _op_CallProperty1(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 4)
@@ -594,7 +594,7 @@ class InstructionTranslator:
         callee = self._reg_name(args[0])
         receiver = self._reg_name(args[1])
         arg1 = self._reg_name(args[2])
-        return f"ACCU = {callee}.call({receiver}, {arg1})"
+        return f"ACCU = __v8_call({callee}, {receiver}, {arg1})"
 
     def _op_CallProperty(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 3)
@@ -604,7 +604,7 @@ class InstructionTranslator:
         call_args = self._expand_range(args[1])
         receiver = call_args[0] if call_args else "undefined"
         arg_text = ", ".join([receiver] + call_args[1:])
-        return f"ACCU = {callee}.call({arg_text})"
+        return f"ACCU = __v8_call({callee}, {arg_text})"
 
     def _op_CloneObject(self, instr: Instruction) -> str:
         source = self._reg_name(instr.args[0])

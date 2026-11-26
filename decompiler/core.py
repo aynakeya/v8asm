@@ -19,13 +19,13 @@ from .recovery.literals import recover_object_literals
 from .recovery.classes import recover_classes
 from .runtime import runtime_prelude
 from .structured import load_structured_objects
-from .structurer import decompile_to_statements
+from .statements import INDENT, indent_lines
+from .structurer import UnstructuredLoopExit, render_structured
 from .translator import InstructionTranslator
 from .try_catch import render_simple_try_catch
 
 
 IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-INDENT = "  "
 
 
 def _format_params(context: DecompilerContext, bytecode: V8BytecodeArray) -> str:
@@ -112,33 +112,22 @@ def _render_linear(
     return lines
 
 
-def _render_structured(
-    translator: InstructionTranslator, instructions: List[Instruction]
-) -> List[str]:
-    statements = decompile_to_statements(translator, instructions)
-    lines: List[str] = []
-    for statement in statements:
-        lines.extend(statement.render(1))
-    return lines
-
-
-def _indent_lines(lines: List[str]) -> List[str]:
-    return [f"{INDENT}{line}" if line else line for line in lines]
-
-
 def _render_source(
     context: DecompilerContext,
     bytecode: V8BytecodeArray,
     translator: InstructionTranslator,
     instructions: List[Instruction],
 ) -> List[str]:
-    recovered = render_simple_try_catch(
-        context, bytecode, translator, instructions
-    )
-    if recovered is None:
-        if bytecode.handler_entries or any(item.mnemonic == "SwitchOnSmiNoFeedback" for item in instructions):
-            return render_dispatch(translator, instructions)
-        recovered = _render_structured(translator, instructions)
+    try:
+        recovered = render_simple_try_catch(
+            context, bytecode, translator, instructions
+        )
+        if recovered is None:
+            if bytecode.handler_entries or any(item.mnemonic == "SwitchOnSmiNoFeedback" for item in instructions):
+                return render_dispatch(translator, instructions)
+            recovered = render_structured(translator, instructions)
+    except UnstructuredLoopExit:
+        return render_dispatch(translator, instructions)
     lines = simplify_lines(recovered, recover_structures=True)
     # A remaining jump is executable control flow, not a removable comment.
     if any(re.match(r"^\s*(?://\s*)?(?:(?:if \(.+\)|loop) )?goto (?:offset_|\?)", line)
@@ -269,12 +258,12 @@ def decompile_bytecode(
             nested = "\n".join([
                 f"const {declaration[1]} = {{",
                 f"  [{key}]({declaration[2]}) {{",
-                *_indent_lines(nested.splitlines()[1:-1]),
+                *indent_lines(nested.splitlines()[1:-1]),
                 "  }",
                 f"}}[{key}];",
             ])
         body.append("")
-        body.extend(_indent_lines(nested.splitlines()))
+        body.extend(indent_lines(nested.splitlines()))
     body.extend(body_lines)
     if class_expansions:
         expanded = []
@@ -330,16 +319,16 @@ def _closure_factory(context, owner, rendered, scopes):
     if owner.func_kind in {"ConciseMethod", "GetterFunction", "SetterFunction"}:
         key = json.dumps(owner.name_value or "")
         parts = ["return {", f"  [{key}]({declaration[2]}) {{",
-                 *_indent_lines(parts[1:-1]), "  }", f"}}[{key}];"]
+                 *indent_lines(parts[1:-1]), "  }", f"}}[{key}];"]
     elif owner.func_kind == "ArrowFunction":
         key = json.dumps(owner.name_value or "")
         parts = [f"return {{ [{key}]: ({declaration[2]}) => {{",
-                 *_indent_lines(parts[1:-1]), f"}} }}[{key}];"]
+                 *indent_lines(parts[1:-1]), f"}} }}[{key}];"]
     else:
         parts[0] = "return " + parts[0]
         parts[-1] += ";"
     return "\n".join([f"function make_{name}({', '.join(scopes)}) {{",
-                      *_indent_lines(parts), "}"])
+                      *indent_lines(parts), "}"])
 
 
 def _read_disassembly_objects(path: Path):

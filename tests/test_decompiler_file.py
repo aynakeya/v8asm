@@ -320,14 +320,18 @@ class DecompilerFileTests(unittest.TestCase):
         path = ROOT / "tests" / "tmp_try_alternate_disasm.txt"
         try:
             path.write_text(dump, encoding="utf-8")
-            output = decompile_file(path)
+            output = decompile_file(path, runtime=True)
         finally:
             path.unlink(missing_ok=True)
 
         self.assertNotIn("goto offset_", output)
         self.assertIn("if (truthy(context_slot[5]) || truthy(context_slot[2])) {", output)
         self.assertIn("} else {", output)
-        self.assertIn("context_slot[7]()", output)
+        observed = observe_javascript(output + """
+context_slot[7] = function () { "use strict"; globalThis.__semantic_result = this === undefined; };
+bytecode_000000001000();
+""")
+        self.assertEqual(observed, {"status": "ok", "value": True})
 
     def test_jump_if_constant_branches_are_structured(self) -> None:
         dump = (

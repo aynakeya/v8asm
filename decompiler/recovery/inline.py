@@ -3,7 +3,10 @@ from __future__ import annotations
 import re
 from typing import List
 
-from .common import code_tokens, is_stable_assignment_target, replace_identifier_reads, uses_identifier
+from .common import (
+    code_tokens, is_first_evaluated_expression, is_stable_assignment_target,
+    replace_identifier_reads, uses_identifier,
+)
 
 REG_TOKEN_RE = re.compile(r"\br\d+\b")
 
@@ -81,6 +84,10 @@ def _inline_single_use_registers(lines: List[str]) -> List[str]:
                 ):
                     break
                 if uses_identifier(out[j], reg):
+                    if not can_cross_statement:
+                        use = re.search(rf"(?<![\w$]){reg}(?![\w$])", code_tokens(stripped))
+                        if not use or not is_first_evaluated_expression(stripped[:use.start()]):
+                            break
                     replacement = replace_identifier_reads(out[j], {reg: expr})
                     if replacement == out[j]:
                         break
@@ -150,16 +157,7 @@ def _is_movement_barrier(line: str) -> bool:
     register_assignment = re.match(r"^r\d+\s*=\s*(.+)$", line)
     if not register_assignment:
         return True
-    rhs = register_assignment.group(1).strip()
-    if _can_cross_statement(rhs):
-        return False
-    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", rhs):
-        return False
-    return not (
-        rhs.startswith(("[", "{"))
-        and "(" not in rhs
-        and "..." not in rhs
-    )
+    return not _can_cross_statement(register_assignment.group(1))
 
 
 def _assigns_referenced_value(line: str, expr: str) -> bool:

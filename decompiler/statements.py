@@ -7,6 +7,10 @@ from typing import List, Optional
 INDENT = "  "
 
 
+def indent_lines(lines: List[str]) -> List[str]:
+    return [f"{INDENT}{line}" if line else line for line in lines]
+
+
 class Statement:
     def render(self, indent: int = 0) -> List[str]:
         raise NotImplementedError

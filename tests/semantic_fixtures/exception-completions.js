@@ -42,19 +42,26 @@ function nestedCompletion() {
 function iteratorCompletion(mode) {
   const events = [];
   const iteratorSuffix = "ator";
+  let index = 0;
   const iterable = {
     [Symbol["iter" + iteratorSuffix]]() { return this; },
-    next() { return { value: 21, done: false }; },
-    return() { events[events.length] = "iterator-closed"; return {}; },
+    next() { return { value: 21 + index, done: index++ >= (mode === 3 ? 0 : 2) }; },
+    return() { events[events.length] = this === iterable ? "iterator-closed" : "wrong-receiver"; return {}; },
   };
+  const suffix = "ll";
+  function shadow() { throw "shadow-called"; }
+  iterable.next["ca" + suffix] = shadow;
+  iterable.return["ca" + suffix] = shadow;
+  let last = -1;
   try {
-    for (const value of iterable) {
-      events[events.length] = value;
-      if (mode) throw 22;
+    for (last of iterable) {
+      events[events.length] = last;
+      if (mode === 1) throw 22;
+      if (mode === 2) continue;
       break;
     }
   } catch (error) { events[events.length] = error; }
-  return events;
+  return [last, events];
 }
 function destructuredCatch() {
   const e = "outer";
@@ -70,6 +77,7 @@ function run() {
   try { completion(3, events); } catch (error) { results[3] = error; }
   results[4] = directReturn(events);
   normalCompletion(events);
-  return [results, events, loopCompletion(), nestedCompletion(), iteratorCompletion(0), iteratorCompletion(1), destructuredCatch()];
+  return [results, events, loopCompletion(), nestedCompletion(), iteratorCompletion(0),
+    iteratorCompletion(1), iteratorCompletion(2), iteratorCompletion(3), destructuredCatch()];
 }
 globalThis.__semantic_result = run();

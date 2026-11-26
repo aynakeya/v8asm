@@ -114,7 +114,7 @@ try {{
             ("ToBooleanLogicalNot", ()): "ACCU = !truthy(ACCU)",
             ("LdaContextSlot", ("r0", "[16]", "[0]")): "ACCU = context_slot(r0, 16, 0)",
             ("StaContextSlot", ("r0", "[16]", "[0]")): "context_slot(r0, 16, 0) = ACCU",
-            ("CallProperty", ("r7", "r8-r10", "[212]")): "ACCU = r7.call(r8, r9, r10)",
+            ("CallProperty", ("r7", "r8-r10", "[212]")): "ACCU = __v8_call(r7, r8, r9, r10)",
             ("TestTypeOf", ("#1",)): 'ACCU = (typeof ACCU === "string")',
             ("JumpIfForInDone", ("[61]", "r6", "r5")): "if (ForInDone(r6, r5)) goto ?",
             ("BitwiseAndSmi.Wide", ("[128]", "[10]")): "ACCU = (ACCU & 128)",
@@ -172,13 +172,13 @@ try {{
     def test_call_with_spread_keeps_operand_receiver_until_propagation(self) -> None:
         self.assertEqual(
             self.translate("CallWithSpread", ["r3", "r4-r6", "[12]"]),
-            "ACCU = r3.call(r4, r5, ...r6)",
+            "ACCU = __v8_call(r3, r4, r5, ...r6)",
         )
 
     def test_call_with_spread_formats_receiver_call(self) -> None:
         self.assertEqual(
             self.translate("CallWithSpread", ["r4", "r5-r6", "[21]"]),
-            "ACCU = r4.call(r5, ...r6)",
+            "ACCU = __v8_call(r4, r5, ...r6)",
         )
 
     def test_construct_with_spread_formats_last_argument_as_spread(self) -> None:

@@ -88,7 +88,9 @@ class SemanticEquivalenceTests(unittest.TestCase):
         )
 
     def test_call_receiver_and_evaluation_order(self) -> None:
-        self.assert_fixture_equivalent("call-order")
+        for suffix in ("", "-10.2.154.26"):
+            with self.subTest(version=suffix):
+                self.assert_fixture_equivalent("call-order", "call-order" + suffix)
 
     def test_string_switch_routing_and_fallthrough(self) -> None:
         for suffix in ("", "-10.2.154.26"):

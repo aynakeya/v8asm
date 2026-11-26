@@ -128,9 +128,10 @@ function doWhileFlow(limit) {
 
 function nestedFlow(limit) {
   const events = [];
-  for (let outer = 0; outer < limit; outer++) {
+  main: for (let outer = 0; outer < limit; events[events.length] = "outer-step", outer++) {
     for (let inner = 0; inner < 4; inner++) {
       if (inner === 1) continue;
+      if (inner === 2 && outer === 1) continue main;
       if (outer === 2) return events;
       if (inner === 3) break;
       events[events.length] = outer * 10 + inner;
@@ -138,6 +139,19 @@ function nestedFlow(limit) {
     events[events.length] = "outer-next";
   }
   return events;
+}
+
+function continueOuter(stopAt, conditionalStep) {
+  const events = [];
+  let outer = 0;
+  main: for (; outer < 3; outer += conditionalStep && outer === 1 ? 2 : 1) {
+    for (let inner = 0; inner < 2; inner++) {
+      events[events.length] = outer * 10 + inner;
+      if (inner === stopAt) continue main;
+    }
+    events[events.length] = "inner-exhausted";
+  }
+  return [outer, events];
 }
 
 const branchEvents = [];
@@ -175,4 +189,7 @@ globalThis.__semantic_result = {
   nestedEmpty: nestedFlow(0),
   nestedExhausted: nestedFlow(2),
   nestedReturn: nestedFlow(4),
+  continueFirst: continueOuter(0, false),
+  continueLater: continueOuter(1, true),
+  continueMiss: continueOuter(2, true),
 };

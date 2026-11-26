@@ -21,7 +21,7 @@ JSON 自动保留这些信息。未知 opcode 的 WARNING 会直接使语义测�
 | `conversion-boundaries` | 字符串转换、一元加/取负的 Number/BigInt/Symbol 边界、负零、转换 hint 与副作用顺序、零参数构造调用 |
 | `iterable-spread` | 独立数组复制、稀疏数组物化、Set、Unicode 迭代、iterator/next/done/value getter 顺序与异常、无额外 IteratorClose |
 | `delete-property` | 严格/非严格删除，计算键与 Symbol、不可配置属性、原始值、null、Proxy 拒绝删除 |
-| `call-order` | 方法 receiver 与参数求值顺序 |
+| `call-order` | 直接调用与提取方法后调用的 receiver、展开参数、显式调用自定义 call、参数与二元运算的 getter 读取顺序（V8 10.2、13.6） |
 | `property-effects` | getter 次数与顺序；解构默认值及抛错路径；嵌套属性的普通/复合赋值、临时值写回、计算期间更换接收对象 |
 | `short-circuit` | 逻辑表达式与空值合并 |
 | `control-flow` | 混合 &&/|| 的全部 16 组真值路径、嵌套条件表达式、外层 else 归属、分支合流、赋值表达式与逻辑赋值的结果值、提前返回、for/while/do-while 的 continue/break 与嵌套循环、条件及更新段副作用次数 |
@@ -36,9 +36,9 @@ JSON 自动保留这些信息。未知 opcode 的 WARNING 会直接使语义测�
 | `context-lifetimes` | 独立 block/catch 环境、分支合流、循环 let 捕获及 break/continue、默认参数 body context、重复调用的独立状态 |
 | `lexical-initialization` | 闭包、寄存器与脚本级 TDZ、重复调用的独立状态、显式 undefined、typeof 未定义全局变量与 getter 异常 |
 | `try-catch`、`try-finally` | 异常与 return/throw/finally completion |
-| `exception-completions` | 纯 try/finally、返回与异常覆盖、循环跳转、嵌套及相邻 handler、IteratorClose 的 break/throw 路径、catch 解构 |
+| `exception-completions` | 纯 try/finally、返回与异常覆盖、循环跳转、嵌套及相邻 handler、catch 解构；自定义迭代器的空输入、continue、break、throw 与关闭顺序，循环变量的最终值 |
 | `class-members` | 基类构造器、实例/静态方法、getter/setter、类自身引用、严格模式 this、方法不可构造性、名称和属性描述符 |
-| `switch-routing` | 字符串 case、default、fallthrough、非字符串输入和分支返回值 |
+| `switch-routing` | 数字与同形字符串 case、共享分支、default、fallthrough、选中分支的副作用和 null/undefined 返回值 |
 
 ## 生成和运行
 
@@ -104,6 +104,8 @@ decompiler 的跨版本语义回归，不是 Electron snapshot 兼容性证明�
 不是标记文本。JSON 观察前先记录类型、数值字符串和负零标志，避免 JSON 把这些差异吞掉。
 `control-flow` 用数组索引写入事件，不依赖 snapshot 中的内置方法名；比较短路调用的
 顺序、分支赋值、迭代次数和提前退出结果，不要求输出恢复成与源码相同的循环语法。
+跨层 `continue` 样例会记录外层更新事件，也覆盖更新表达式含条件分支、内层首次命中、
+后续命中和自然耗尽。更新丢失会导致超时，更新重复会改变事件记录或最终计数。
 同时观察 `?:`、`&&`、`||`、`??` 内赋值的表达式结果与赋值目标，覆盖局部变量的
 `??=`、`||=`、`&&=`，区分 0、false、null、undefined 和真值路径。调用事件另行
 比较，不能仅凭赋值目标正确就认为表达式结果和副作用也正确。

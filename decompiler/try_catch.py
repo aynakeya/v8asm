@@ -8,13 +8,13 @@ from .context import DecompilerContext, RESERVED_WORDS
 from .instruction import Instruction
 from .objects import V8Address
 from .objects.bytecode import V8BytecodeArray
-from .structurer import decompile_to_statements
+from .statements import INDENT, indent_lines
+from .structurer import render_structured
 from .translator import InstructionTranslator
 from .utils import parse_jump_target
 
 
 IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-INDENT = "  "
 
 
 def _catch_cell(context, translator, instruction, name):
@@ -24,20 +24,6 @@ def _catch_cell(context, translator, instruction, name):
     fields = ", ".join(f"[{json.dumps(context.scope_slot_name(scope, slot))}]: {name}"
                        for slot in scope.context_slot_names)
     return [f"{INDENT * 2}{context.scope_variable(scope.address)} = {{ {fields} }}"]
-
-
-def _render_fragment(
-    translator: InstructionTranslator, instructions: List[Instruction]
-) -> List[str]:
-    statements = decompile_to_statements(translator, instructions)
-    lines: List[str] = []
-    for statement in statements:
-        lines.extend(statement.render(1))
-    return lines
-
-
-def _indent_lines(lines: List[str]) -> List[str]:
-    return [f"{INDENT}{line}" if line else line for line in lines]
 
 
 def _instruction_index_at_or_after(
@@ -329,15 +315,15 @@ def _render_try_finally(context, bytecode, translator, instructions):
         if any((target := parse_jump_target(item)) is not None and target not in offsets for item in region):
             return None
     prefix = _strip_exception_scaffolding(instructions[:start], {f"r{entry.data}"}, pending)
-    output = _render_fragment(translator, prefix)
+    output = render_structured(translator, prefix)
     output.append(f"{INDENT}try {{")
-    output.extend(_indent_lines(_render_fragment(translator, body)))
+    output.extend(indent_lines(render_structured(translator, body)))
     if returned is not None:
         output.append(f"{INDENT * 2}return {expression}")
     output.append(f"{INDENT}}} finally {{")
-    output.extend(_indent_lines(_render_fragment(translator, instructions[finalizer:dispatch_start])))
+    output.extend(indent_lines(render_structured(translator, instructions[finalizer:dispatch_start])))
     output.append(f"{INDENT}}}")
-    output.extend(_render_fragment(translator, instructions[suffix:]))
+    output.extend(render_structured(translator, instructions[suffix:]))
     return output
 
 
@@ -491,44 +477,44 @@ def _render_try_catch_finally(
         finalizer_body = instructions[finalizer_start:dispatch_start]
         catch_name = _catch_binding_name(context, translator, catch_context)
 
-        output = _render_fragment(translator, prefix)
+        output = render_structured(translator, prefix)
         if not outer_prefix:
             output.append(f"{INDENT}try {{")
-            output.extend(_indent_lines(_render_fragment(translator, try_body)))
+            output.extend(indent_lines(render_structured(translator, try_body)))
             output.append(f"{INDENT * 2}return {try_result}")
             output.append(f"{INDENT}}} catch ({catch_name}) {{")
             output.extend(_catch_cell(context, translator, catch_context, catch_name))
             output.extend(
-                _indent_lines(_render_fragment(translator, catch_body))
+                indent_lines(render_structured(translator, catch_body))
             )
             output.append(f"{INDENT * 2}return {catch_result}")
         else:
             inner_lines = [f"{INDENT}try {{"]
             inner_lines.extend(
-                _indent_lines(_render_fragment(translator, try_body))
+                indent_lines(render_structured(translator, try_body))
             )
             inner_lines.append(f"{INDENT * 2}return {try_result}")
             inner_lines.append(f"{INDENT}}} catch ({catch_name}) {{")
             inner_lines.extend(_catch_cell(context, translator, catch_context, catch_name))
             inner_lines.extend(
-                _indent_lines(_render_fragment(translator, catch_body))
+                indent_lines(render_structured(translator, catch_body))
             )
             inner_lines.append(f"{INDENT * 2}return {catch_result}")
             inner_lines.append(f"{INDENT}}}")
 
             output.append(f"{INDENT}try {{")
             output.extend(
-                _indent_lines(_render_fragment(translator, outer_prefix))
+                indent_lines(render_structured(translator, outer_prefix))
             )
-            output.extend(_indent_lines(inner_lines))
+            output.extend(indent_lines(inner_lines))
         output.append(f"{INDENT}}} finally {{")
         output.extend(
-            _indent_lines(_render_fragment(translator, finalizer_body))
+            indent_lines(render_structured(translator, finalizer_body))
         )
         output.append(f"{INDENT}}}")
         if suffix_start < len(instructions):
             output.extend(
-                _render_fragment(translator, instructions[suffix_start:])
+                render_structured(translator, instructions[suffix_start:])
             )
         return output
     return None
@@ -662,7 +648,7 @@ def _render_single_try_catch(
                                 guard_condition,
                             )
                         else:
-                            prefix_lines = _render_fragment(translator, prefix)
+                            prefix_lines = render_structured(translator, prefix)
                             prefix_lines.append(f"{INDENT}{last_text}")
 
     catch_context = next(
@@ -677,16 +663,16 @@ def _render_single_try_catch(
         return None
     catch_name = _catch_binding_name(context, translator, catch_context)
 
-    try_lines = _render_fragment(translator, try_instructions)
-    catch_lines = _render_fragment(translator, catch_body)
+    try_lines = render_structured(translator, try_instructions)
+    catch_lines = render_structured(translator, catch_body)
     if not try_lines or not catch_lines:
         return None
 
     try_catch_lines = [f"{INDENT}try {{"]
-    try_catch_lines.extend(_indent_lines(try_lines))
+    try_catch_lines.extend(indent_lines(try_lines))
     try_catch_lines.append(f"{INDENT}}} catch ({catch_name}) {{")
     try_catch_lines.extend(_catch_cell(context, translator, catch_context, catch_name))
-    try_catch_lines.extend(_indent_lines(catch_lines))
+    try_catch_lines.extend(indent_lines(catch_lines))
     try_catch_lines.append(f"{INDENT}}}")
 
     output: List[str] = []
@@ -701,30 +687,30 @@ def _render_single_try_catch(
     if alternate is not None:
         setup, condition, alternate_instructions, final_suffix = alternate
         if setup:
-            output.extend(_render_fragment(translator, setup))
+            output.extend(render_structured(translator, setup))
         output.append(f"{INDENT}if ({condition}) {{")
-        output.extend(_indent_lines(try_catch_lines))
+        output.extend(indent_lines(try_catch_lines))
         output.append(f"{INDENT}}} else {{")
         output.extend(
-            _indent_lines(_render_fragment(translator, alternate_instructions))
+            indent_lines(render_structured(translator, alternate_instructions))
         )
         output.append(f"{INDENT}}}")
         if final_suffix:
-            output.extend(_render_fragment(translator, final_suffix))
+            output.extend(render_structured(translator, final_suffix))
         return output
 
     if prefix_lines is not None:
         output.extend(prefix_lines)
     elif prefix:
-        output.extend(_render_fragment(translator, prefix))
+        output.extend(render_structured(translator, prefix))
     if guard_condition:
         output.append(f"{INDENT}if ({guard_condition}) {{")
-        output.extend(_indent_lines(try_catch_lines))
+        output.extend(indent_lines(try_catch_lines))
         output.append(f"{INDENT}}}")
     else:
         output.extend(try_catch_lines)
     if suffix:
-        output.extend(_render_fragment(translator, suffix))
+        output.extend(render_structured(translator, suffix))
     return output
 
 

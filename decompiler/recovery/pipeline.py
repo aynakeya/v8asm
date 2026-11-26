@@ -14,7 +14,6 @@ from .arrays import _compact_fixed_array_builders, _compact_spread_array_builder
 from .calls import (
     _fold_adjacent_bound_method_calls,
     _rewrite_bound_method_calls,
-    _rewrite_direct_bound_method_calls,
 )
 from .cleanup import (
     _coalesce_accu_store_aliases,
@@ -63,11 +62,6 @@ from .properties import (
     _compact_keyed_property_reads,
 )
 from .strings import _compact_string_concat_chains
-from .switch import (
-    _recover_constant_dispatch_assignments,
-    _recover_switch_assignments,
-    _recover_two_case_switch,
-)
 
 
 def recover_js_structures(lines: List[str]) -> List[str]:
@@ -89,7 +83,6 @@ def recover_js_structures(lines: List[str]) -> List[str]:
     current = inline_accu_condition_loads(current)
     current = recover_or_fallback_returns(current)
     current = combine_nested_truthy_ifs(current)
-    current = _recover_switch_assignments(current)
     current = _compact_object_literal_initializers(current)
     current = _inline_single_use_registers(current)
     current = _recover_accu_conditional_expr(current)
@@ -98,8 +91,6 @@ def recover_js_structures(lines: List[str]) -> List[str]:
     current = _recover_accu_conditional_return_expr(current)
     current = _simplify_accu_throw(current)
     current = _flatten_else_after_early_exit(current)
-    current = _recover_two_case_switch(current)
-    current = _recover_constant_dispatch_assignments(current)
     current = _compact_accu_compare_if(current)
     # Normalize register traffic, then recover calls and literal builders.
     current = _collapse_accu_store(current)
@@ -137,7 +128,7 @@ def recover_js_structures(lines: List[str]) -> List[str]:
     current = drop_redundant_empty_else_truthy_guards(current)
     current = _compact_object_literal_initializers(current)
     current = _fold_adjacent_bound_method_calls(current)
-    current = _rewrite_direct_bound_method_calls(current)
+    current = _rewrite_bound_method_calls(current)
     current = compact_accumulator_expressions(current)
     current = _inline_object_values_until_stable(current)
     current = _normalize_block_indentation(current)

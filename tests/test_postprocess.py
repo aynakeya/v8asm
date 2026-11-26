@@ -9,7 +9,7 @@ from decompiler.recovery.propagation import simplify_lines
 from decompiler.recovery.common import _compact_compound_assignments
 from decompiler.recovery.calls import (
     _fold_adjacent_bound_method_calls,
-    _rewrite_direct_bound_method_calls,
+    _rewrite_bound_method_calls,
 )
 from decompiler.parser import parse_objects
 
@@ -66,37 +66,6 @@ class SimplifyLinesTests(unittest.TestCase):
 
         self.assertEqual(simplified, lines)
 
-    def test_recovers_constant_dispatch_assignment_map(self) -> None:
-        lines = [
-            "r0 = context_slot[36]",
-            'ACCU = "zh-CN"',
-            "ACCU = (context_slot[36] === ACCU)",
-            "if (ACCU) goto offset_657",
-            'ACCU = "zh-Hans"',
-            "ACCU = (r0 === ACCU)",
-            "if (ACCU) goto offset_657",
-            'ACCU = "zh-TW"',
-            "ACCU = (r0 === ACCU)",
-            "if (ACCU) goto offset_663",
-            "// goto offset_873",
-            'script_context[36] = "zh-Hans"',
-            "// goto offset_877",
-            'script_context[36] = "zh-Hant"',
-            "// goto offset_877",
-            'script_context[36] = "Base"',
-            "return context_slot[36]",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                'script_context[36] = ({"zh-CN": "zh-Hans", "zh-Hans": "zh-Hans", "zh-TW": "zh-Hant"}[context_slot[36]] ?? "Base")',
-                "return context_slot[36]",
-            ],
-        )
-
     def test_drops_redundant_empty_else_truthy_guard(self) -> None:
         lines = [
             "if (!truthy(arg0.hasUnsaved)) {",
@@ -137,7 +106,8 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual(
             simplified,
             [
-                "context_slot[7]()",
+                "r0 = context_slot[7]",
+                "r0()",
             ],
         )
 
@@ -345,8 +315,8 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_keeps_shared_bound_method_value_for_multiple_calls(self) -> None:
         lines = [
             "r13 = r14.toUpperCase",
-            "r13.call(r14)",
-            "r3 = r13.call(r14)",
+            "__v8_call(r13, r14)",
+            "r3 = __v8_call(r13, r14)",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -358,28 +328,28 @@ class SimplifyLinesTests(unittest.TestCase):
             (
                 [
                     "r1 = r0.isDestroyed",
-                    "if (truthy(r1.call(r0))) {",
+                    "if (truthy(__v8_call(r1, r0))) {",
                 ],
                 ["if (truthy(r0.isDestroyed())) {"],
             ),
             (
                 [
                     "r0 = r1.useDarkThemeBefore",
-                    "if (!(r0.call(r1) !== null)) {",
+                    "if (!(__v8_call(r0, r1) !== null)) {",
                 ],
                 ["if (!(r1.useDarkThemeBefore() !== null)) {"],
             ),
             (
                 [
                     "r9 = r10.exec",
-                    "r9 = (r9.call(r10, r4) || [])",
+                    "r9 = (__v8_call(r9, r10, r4) || [])",
                 ],
                 ["r9 = (r10.exec(r4) || [])"],
             ),
             (
                 [
                     "r2 = r3.render",
-                    "return String(r2.call(r3, arg0))",
+                    "return String(__v8_call(r2, r3, arg0))",
                 ],
                 ["return String(r3.render(arg0))"],
             ),
@@ -394,7 +364,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_adjacent_bound_call_with_different_receiver(self) -> None:
         lines = [
             "r1 = r0.isDestroyed",
-            "if (truthy(r1.call(r2))) {",
+            "if (truthy(__v8_call(r1, r2))) {",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -403,7 +373,7 @@ class SimplifyLinesTests(unittest.TestCase):
         lines = [
             "r1 = r0.isDestroyed",
             "observe(r0)",
-            "if (truthy(r1.call(r0))) {",
+            "if (truthy(__v8_call(r1, r0))) {",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -411,7 +381,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_complex_member_receiver(self) -> None:
         lines = [
             "r1 = obj.child.method",
-            "if (truthy(r1.call(obj.child))) {",
+            "if (truthy(__v8_call(r1, obj.child))) {",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -419,7 +389,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_bound_call_after_another_evaluated_expression(self) -> None:
         lines = [
             "r1 = r0.method",
-            "r2 = combine(sideEffect(), r1.call(r0))",
+            "r2 = combine(sideEffect(), __v8_call(r1, r0))",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -427,7 +397,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_bound_call_when_temporary_is_reused(self) -> None:
         lines = [
             "r1 = r0.method",
-            "r2 = (r1.call(r0) || r1)",
+            "r2 = (__v8_call(r1, r0) || r1)",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -435,8 +405,8 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_bound_call_with_later_accu_result_alias(self) -> None:
         lines = [
             "r1 = r0.method",
-            "ACCU = r1.call(r0)",
-            "target.value = r1.call(r0)",
+            "ACCU = __v8_call(r1, r0)",
+            "target.value = __v8_call(r1, r0)",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -444,8 +414,8 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_does_not_fold_before_self_referential_reassignment(self) -> None:
         lines = [
             "r1 = r0.method",
-            "ACCU = r1.call(r0)",
-            "r1 = r1.call(r0)",
+            "ACCU = __v8_call(r1, r0)",
+            "r1 = __v8_call(r1, r0)",
         ]
 
         self.assertEqual(_fold_adjacent_bound_method_calls(lines), lines)
@@ -455,7 +425,7 @@ class SimplifyLinesTests(unittest.TestCase):
     ) -> None:
         lines = [
             "r1 = r0.method",
-            "if (truthy(r1.call(r0))) {",
+            "if (truthy(__v8_call(r1, r0))) {",
             "  r1 = replacement",
             "}",
             "return r1",
@@ -465,13 +435,13 @@ class SimplifyLinesTests(unittest.TestCase):
 
     def test_rewrites_direct_bound_calls_inside_expressions(self) -> None:
         lines = [
-            "if (!truthy(r0.isDestroyed.call(r0))) {",
-            'result = (settings.get.call(settings, "theme") || null)',
-            "return context_slot[58].isDestroyed.call(context_slot[58])",
+            "if (!truthy(__v8_call(r0.isDestroyed, r0))) {",
+            'result = (__v8_call(settings.get, settings, "theme") || null)',
+            "return __v8_call(context_slot[58].isDestroyed, context_slot[58])",
         ]
 
         self.assertEqual(
-            _rewrite_direct_bound_method_calls(lines),
+            _rewrite_bound_method_calls(lines),
             [
                 "if (!truthy(r0.isDestroyed())) {",
                 'result = (settings.get("theme") || null)',
@@ -481,17 +451,17 @@ class SimplifyLinesTests(unittest.TestCase):
 
     def test_keeps_non_matching_or_complex_direct_bound_calls(self) -> None:
         lines = [
-            "if (truthy(r0.isDestroyed.call(r1))) {",
-            "return getTarget().method.call(getTarget())",
-            "return obj.child.method.call(obj.child)",
+            "if (truthy(__v8_call(r0.isDestroyed, r1))) {",
+            "return __v8_call(getTarget().method, getTarget())",
+            "return __v8_call(obj.child.method, obj.child)",
         ]
 
-        self.assertEqual(_rewrite_direct_bound_method_calls(lines), lines)
+        self.assertEqual(_rewrite_bound_method_calls(lines), lines)
 
     def test_simplifies_adjacent_bound_call_inside_condition(self) -> None:
         lines = [
             "r1 = r0.isDestroyed",
-            "if (!truthy(r1.call(r0))) {",
+            "if (!truthy(__v8_call(r1, r0))) {",
             "  return false",
             "}",
         ]
@@ -499,13 +469,13 @@ class SimplifyLinesTests(unittest.TestCase):
         simplified = simplify_lines(lines, recover_structures=True)
 
         self.assertIn("if (!truthy(r0.isDestroyed())) {", simplified)
-        self.assertNotIn("r1.call(r0)", simplified)
+        self.assertNotIn("__v8_call(r1, r0)", simplified)
 
     def test_simplifies_bound_call_result_without_duplicate_invocation(self) -> None:
         lines = [
             "ACCU = r0.method",
             "r1 = ACCU",
-            "ACCU = r1.call(r0)",
+            "ACCU = __v8_call(r1, r0)",
             "r1 = ACCU",
             "return r1",
         ]
@@ -516,14 +486,14 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual("\n".join(simplified).count("r0.method()"), 1)
 
     def test_rewrites_direct_bound_method_call(self) -> None:
-        lines = ["return JSON.parse.call(JSON, arg0)"]
+        lines = ["return __v8_call(JSON.parse, JSON, arg0)"]
 
         simplified = simplify_lines(lines, recover_structures=True)
 
         self.assertEqual(simplified, ["return JSON.parse(arg0)"])
 
     def test_rewrites_bound_method_call_with_nested_arguments(self) -> None:
-        lines = ['return obj.method.call(obj, pair(1, 2), "a,b", [3, 4])']
+        lines = ['return __v8_call(obj.method, obj, pair(1, 2), "a,b", [3, 4])']
 
         simplified = simplify_lines(lines, recover_structures=True)
 
@@ -535,7 +505,7 @@ class SimplifyLinesTests(unittest.TestCase):
             "r11 = ACCU",
             "r12 = r0",
             "r13 = arg1",
-            "ACCU = r11.call(r12, r13)",
+            "ACCU = __v8_call(r11, r12, r13)",
             "return ACCU",
         ]
 
@@ -547,14 +517,14 @@ class SimplifyLinesTests(unittest.TestCase):
         lines = [
             'r11 = r0["push"]',
             "r12 = other",
-            "return r11.call(r12, arg1)",
+            "return __v8_call(r11, r12, arg1)",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
 
         self.assertEqual(
             simplified,
-            ['return r0["push"].call(other, arg1)'],
+            ['return __v8_call(r0["push"], other, arg1)'],
         )
 
     def test_invalidates_bound_method_alias_when_source_is_reassigned(self) -> None:
@@ -562,12 +532,12 @@ class SimplifyLinesTests(unittest.TestCase):
             "r2 = obj.method",
             "r1 = obj",
             "obj = other",
-            "return r2.call(r1)",
+            "return __v8_call(r2, r1)",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
 
-        self.assertIn("return r2.call(r1)", simplified)
+        self.assertIn("return __v8_call(r2, r1)", simplified)
         self.assertNotIn("return obj.method()", simplified)
 
     def test_property_load_followed_by_store_is_evaluated_once(self) -> None:
@@ -584,7 +554,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_rewrites_bound_method_call_inside_string_wrapper(self) -> None:
         lines = [
             "r2 = r3.toUpperCase",
-            "r1 = String(r2.call(r3))",
+            "r1 = String(__v8_call(r2, r3))",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -597,7 +567,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_rewrites_bound_method_call_inside_compound_assignment(self) -> None:
         lines = [
             "r4 = Math.max",
-            "r3 += r4.call(Math, ...r0)",
+            "r3 += __v8_call(r4, Math, ...r0)",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -610,7 +580,7 @@ class SimplifyLinesTests(unittest.TestCase):
     def test_rewrites_bound_method_call_inside_binary_return(self) -> None:
         lines = [
             "r4 = r1.sum",
-            "return (r3 + r4.call(r1))",
+            "return (r3 + __v8_call(r4, r1))",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -618,7 +588,7 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual(simplified, ["return (r3 + r1.sum())"])
 
     def test_rewrites_direct_member_call_inside_binary_return(self) -> None:
-        lines = ['return (r3 + r2.join.call(r2, ","))']
+        lines = ['return (r3 + __v8_call(r2.join, r2, ","))']
 
         simplified = simplify_lines(lines, recover_structures=True)
 
@@ -632,7 +602,7 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual(simplified, ["return (r3 + Array.prototype.slice.call(arguments, 1))"])
 
     def test_rewrites_identifier_call_with_undefined_receiver(self) -> None:
-        lines = ['r3 = collect.call(undefined, "x", ...r0)']
+        lines = ['r3 = __v8_call(collect, undefined, "x", ...r0)']
 
         simplified = simplify_lines(lines, recover_structures=True)
 
@@ -695,8 +665,9 @@ class SimplifyLinesTests(unittest.TestCase):
             simplified,
             [
                 "return _AsyncFunctionResolve(r0, r5)",
+                "r5 = async_reject_exception",
                 "// SetPendingMessage",
-                "return _AsyncFunctionReject(r0, async_reject_exception)",
+                "return _AsyncFunctionReject(r0, r5)",
             ],
         )
 
@@ -1331,7 +1302,7 @@ class SimplifyLinesTests(unittest.TestCase):
             "r2 = r1.next",
             "ACCU = false",
             "while (!(truthy(ACCU))) {",
-            "  r3 = r2.call(r1)",
+            "  r3 = __v8_call(r2, r1)",
             "  if (!(truthy(ACCU))) {",
             "    r4 = r3",
             "    r0[r5] = r3.value",
@@ -1389,7 +1360,7 @@ class SimplifyLinesTests(unittest.TestCase):
             "r0 = r3",
             "r3 = context_slot[3]",
             "r1 = new Pair(...r0)",
-            "return Math.max.call(Math, ...r0)",
+            "return __v8_call(Math.max, Math, ...r0)",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -1887,44 +1858,6 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual(
             simplified,
             ['r3 = (context_slot[2].call(undefined, "x", ...r0) + ":")'],
-        )
-
-    def test_recovers_two_case_switch_assignment_as_conditional_value(self) -> None:
-        lines = [
-            "ACCU = undefined",
-            "r4 = undefined",
-            "ACCU = 1",
-            "ACCU = (arg2 === ACCU)",
-            "r13 = arg2",
-            "if (!(truthy(ACCU))) {",
-            "  ACCU = 2",
-            "  ACCU = (r13 === ACCU)",
-            "  if (!(truthy(ACCU))) {",
-            "    // goto offset_332",
-            "  }",
-            "  else {",
-            '    ACCU = "two"',
-            '    r4 = "two"',
-            "  }",
-            "}",
-            "else {",
-            '  ACCU = "one"',
-            '  r4 = "one"',
-            "  // goto offset_335",
-            "}",
-            'ACCU = "other"',
-            'r4 = "other"',
-            "r13 = String(r4)",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                'r4 = ((arg2 === 1) ? "one" : ((arg2 === 2) ? "two" : "other"))',
-                "r13 = String(r4)",
-            ],
         )
 
 

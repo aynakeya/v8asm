@@ -1,8 +1,34 @@
 {
   "artifacts": {
+    "call-order-10.2.154.26.jsc": {
+      "arch": "x64",
+      "cache_sha256": "7179b0101fd474f0fd110ebfdf89b093005c7a9ba76346f329c7eadeb1913111",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "18.20.8",
+      "platform": "linux",
+      "runtime": "node18",
+      "source": "call-order.js",
+      "source_sha256": "5428cfedbe2d79a033955d5dc33e31348d3a796357085edb260c7450308ab456",
+      "v8_version": "10.2.154.26-node.39"
+    },
+    "call-order.jsc": {
+      "arch": "x64",
+      "cache_sha256": "deb2061033edd776c7ff9c0d52d568bf2064dfdc98fa81fbb22f896a2090e5b5",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "24.7.0",
+      "platform": "linux",
+      "runtime": "node24",
+      "source": "call-order.js",
+      "source_sha256": "5428cfedbe2d79a033955d5dc33e31348d3a796357085edb260c7450308ab456",
+      "v8_version": "13.6.233.10-node.26"
+    },
     "control-flow-10.2.154.26.jsc": {
       "arch": "x64",
-      "cache_sha256": "90be9ce7fe3486718e05bda0159be98de8cad296f0aa7ef1585aac33a6950950",
+      "cache_sha256": "3896567fab7a3093ad419071c0d17464fefad397c9e96c22846fe854b2608125",
       "compile_flags": [
         "--no-lazy"
       ],
@@ -10,12 +36,12 @@
       "platform": "linux",
       "runtime": "node18",
       "source": "control-flow.js",
-      "source_sha256": "010300cda5d5e2e3e8371b041f120afeeee7a0733d8c3f86bc2122437a57ab3a",
+      "source_sha256": "705029e4a8687554bd7f88119ef2d326da50679021dde95f3fed5867ef68a5a8",
       "v8_version": "10.2.154.26-node.39"
     },
     "control-flow-11.3.244.8.jsc": {
       "arch": "x64",
-      "cache_sha256": "b4713f073c1679f1d5d7f3b44fea9cbd1cdfb7beeda3bb7b1aba23001ca4ce7f",
+      "cache_sha256": "d2fa5fcf8ac7ef895b86b15ee01b40dcf15b03bb89866a987846840ab4d3871e",
       "compile_flags": [
         "--no-lazy"
       ],
@@ -23,12 +49,12 @@
       "platform": "linux",
       "runtime": "node20",
       "source": "control-flow.js",
-      "source_sha256": "010300cda5d5e2e3e8371b041f120afeeee7a0733d8c3f86bc2122437a57ab3a",
+      "source_sha256": "705029e4a8687554bd7f88119ef2d326da50679021dde95f3fed5867ef68a5a8",
       "v8_version": "11.3.244.8-node.38"
     },
     "control-flow-12.4.254.21.jsc": {
       "arch": "x64",
-      "cache_sha256": "7cabdb660ea8bd793e675af72246dd0545a3295a36310dbdd6c4243e40e4ff4b",
+      "cache_sha256": "ce534f00dd35108f40e29f3960d592bfb20a9ac6824ed4bec90078b842391a08",
       "compile_flags": [
         "--no-lazy"
       ],
@@ -36,12 +62,12 @@
       "platform": "linux",
       "runtime": "node22",
       "source": "control-flow.js",
-      "source_sha256": "010300cda5d5e2e3e8371b041f120afeeee7a0733d8c3f86bc2122437a57ab3a",
+      "source_sha256": "705029e4a8687554bd7f88119ef2d326da50679021dde95f3fed5867ef68a5a8",
       "v8_version": "12.4.254.21-node.26"
     },
     "control-flow.jsc": {
       "arch": "x64",
-      "cache_sha256": "2ee96c5c0f90813f43b00e6f4b200f2a823d37ef788dba0c18abac989061a7d0",
+      "cache_sha256": "f6f27a5c1bd94df65dd345d42a9a1506005f1e946ac28e3a9565798001caef92",
       "compile_flags": [
         "--no-lazy"
       ],
@@ -49,7 +75,7 @@
       "platform": "linux",
       "runtime": "node24",
       "source": "control-flow.js",
-      "source_sha256": "010300cda5d5e2e3e8371b041f120afeeee7a0733d8c3f86bc2122437a57ab3a",
+      "source_sha256": "705029e4a8687554bd7f88119ef2d326da50679021dde95f3fed5867ef68a5a8",
       "v8_version": "13.6.233.10-node.26"
     },
     "conversion-boundaries-10.2.154.26.jsc": {
@@ -102,6 +128,58 @@
       "runtime": "node24",
       "source": "conversion-boundaries.js",
       "source_sha256": "ac39bab78141fae62996d62affe61e1661af10d1befba674d4e609f8687a3dfd",
+      "v8_version": "13.6.233.10-node.26"
+    },
+    "exception-completions-10.2.154.26.jsc": {
+      "arch": "x64",
+      "cache_sha256": "8f52e7999b23b0451135e1e730fd5cf64c4ce1f1c166921c1015acc6d95801b9",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "18.20.8",
+      "platform": "linux",
+      "runtime": "node18",
+      "source": "exception-completions.js",
+      "source_sha256": "9d5a38ca40e143feb82bd1b898562c8ac6a184ce3ec0a5b95089afc1e05eab9a",
+      "v8_version": "10.2.154.26-node.39"
+    },
+    "exception-completions-11.3.244.8.jsc": {
+      "arch": "x64",
+      "cache_sha256": "e9557ca0a9067522f81d2575cf72018683af8857800b36c80902f6b40e17fd9f",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "20.20.2",
+      "platform": "linux",
+      "runtime": "node20",
+      "source": "exception-completions.js",
+      "source_sha256": "9d5a38ca40e143feb82bd1b898562c8ac6a184ce3ec0a5b95089afc1e05eab9a",
+      "v8_version": "11.3.244.8-node.38"
+    },
+    "exception-completions-12.4.254.21.jsc": {
+      "arch": "x64",
+      "cache_sha256": "1ffcc4f601ac20d06e0e0133b0cd542f1d016cadd52b3d1cba602b670edf5494",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "22.17.0",
+      "platform": "linux",
+      "runtime": "node22",
+      "source": "exception-completions.js",
+      "source_sha256": "9d5a38ca40e143feb82bd1b898562c8ac6a184ce3ec0a5b95089afc1e05eab9a",
+      "v8_version": "12.4.254.21-node.26"
+    },
+    "exception-completions.jsc": {
+      "arch": "x64",
+      "cache_sha256": "070b93b9a0be1b57528f37793839c82a90a83f673c79fe5ff385e2f0fd939279",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "24.7.0",
+      "platform": "linux",
+      "runtime": "node24",
+      "source": "exception-completions.js",
+      "source_sha256": "9d5a38ca40e143feb82bd1b898562c8ac6a184ce3ec0a5b95089afc1e05eab9a",
       "v8_version": "13.6.233.10-node.26"
     },
     "iterable-spread-10.2.154.26.jsc": {
@@ -311,6 +389,32 @@
       "source": "property-effects.js",
       "source_sha256": "e3456f8808355901062b695f09bba7bbbbc064d767b03b49d1d231eb0ec0522c",
       "v8_version": "13.6.233.10-node.26"
+    },
+    "switch-routing-10.2.154.26.jsc": {
+      "arch": "x64",
+      "cache_sha256": "0ef939cb9cc7a02d3793353cda77733ea2d949bc5027c54c60c2ba96b47b49b6",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "18.20.8",
+      "platform": "linux",
+      "runtime": "node18",
+      "source": "switch-routing.js",
+      "source_sha256": "188ff9cf7c047d8c7f12bafc2c220f7b43143ecc4a79e2ca60b428be2e14f17c",
+      "v8_version": "10.2.154.26-node.39"
+    },
+    "switch-routing.jsc": {
+      "arch": "x64",
+      "cache_sha256": "f8c4a01de2facd48ac02a79c217144c0e30ea9e8cb0a5373ed3bef66762b4850",
+      "compile_flags": [
+        "--no-lazy"
+      ],
+      "node_version": "24.7.0",
+      "platform": "linux",
+      "runtime": "node24",
+      "source": "switch-routing.js",
+      "source_sha256": "188ff9cf7c047d8c7f12bafc2c220f7b43143ecc4a79e2ca60b428be2e14f17c",
+      "v8_version": "13.6.233.10-node.26"
     }
   },
   "compile_flags": [
@@ -320,6 +424,7 @@
     "node18": {
       "cache_suffix": "-10.2.154.26",
       "fixtures": [
+        "call-order",
         "class-members",
         "context-lifetimes",
         "control-flow",

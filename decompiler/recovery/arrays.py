@@ -267,13 +267,13 @@ def _match_object_values_call(
     if direct:
         return _CallMatch(direct.group(1), direct.group(2), idx + 1)
 
-    accu_call = re.match(r"^ACCU\s*=\s*(r\d+)\.call\(Object,\s*(.+)\)$", lines[idx].strip())
+    accu_call = re.match(r"^ACCU\s*=\s*__v8_call\((r\d+), Object, (.+)\)$", lines[idx].strip())
     if accu_call and accu_call.group(1) in method_regs:
         idx += 1
         if idx >= len(lines):
             return None
 
-    bound = re.match(r"^(r\d+)\s*=\s*(r\d+)\.call\(Object,\s*(.+)\)$", lines[idx].strip())
+    bound = re.match(r"^(r\d+)\s*=\s*__v8_call\((r\d+), Object, (.+)\)$", lines[idx].strip())
     if bound and bound.group(2) in method_regs:
         return _CallMatch(bound.group(1), bound.group(3), idx + 1)
 

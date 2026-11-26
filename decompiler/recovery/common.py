@@ -41,6 +41,11 @@ def replace_identifier_reads(text: str, replacements: Dict[str, str]) -> str:
             continue
         if prefix.endswith(("++", "--")) or re.match(r"(?:[+\-*/%&|^]?=(?!=)|\+\+|--)", suffix):
             continue
+        # Inlining a member as the callee binds its receiver; eval can become direct.
+        if suffix.startswith("(") and (
+            value == "eval" or not re.fullmatch(r"[A-Za-z_$][\w$]*", value)
+        ):
+            continue
         text = text[:match.start()] + value + text[match.end():]
     return text
 
@@ -59,6 +64,40 @@ def is_stable_assignment_target(target: str) -> bool:
         r"(?:\.[A-Za-z_$][\w$]*|\[(?:-?\d+|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')\])",
         target,
     ) is not None
+
+
+_CALL_PREFIX = re.compile(
+    r"(?:r\d+|arg\d+|__v8_call|define_literal_property|DefineAccessorPropertyUnchecked)\(\s*"
+    r'(?:(?:r\d+|arg\d+|\d+|null|true|false|"(?:\\.|[^"\\])*"),\s*)*'
+)
+
+
+def is_first_evaluated_expression(prefix: str) -> bool:
+    remaining = re.sub(r"^(?:return\b|throw\b|(?:if|while)\s*\()\s*", "", prefix.strip())
+    assignment = re.match(r"^(.+?)\s*=(?!=)\s*", remaining)
+    if assignment:
+        target = assignment[1].strip()
+        if not (is_stable_assignment_target(target) or re.fullmatch(r"r\d+\s*[+\-*/%]", target)):
+            return False
+        remaining = remaining[assignment.end():]
+
+    # Walk into eager operands. Earlier calls, property loads and short circuits
+    # must keep their order relative to the expression being moved.
+    while remaining:
+        operand = re.match(r"^(?:r\d+|arg\d+)\s+[+\-*/%](?:\s+|$)", remaining)
+        if operand:
+            remaining = remaining[operand.end():]
+            if not remaining:
+                return True
+        group = re.match(r"^(?:[(!~]|(?:truthy|isNullish|String|Boolean)\s*\()\s*", remaining)
+        if group:
+            remaining = remaining[group.end():]
+            continue
+        call = _CALL_PREFIX.match(remaining)
+        if not call:
+            return False
+        remaining = remaining[call.end():]
+    return True
 
 
 def is_live_after(lines: list[str], start: int, name: str) -> bool:

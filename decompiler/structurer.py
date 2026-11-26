@@ -16,6 +16,10 @@ from .translator import InstructionTranslator
 from .utils import parse_jump_target, strip_trailing_goto
 
 
+class UnstructuredLoopExit(Exception):
+    """The jump leaves a loop at a target that needs basic-block dispatch."""
+
+
 class Structurer:
     def __init__(self, translator: InstructionTranslator, blocks: List[BasicBlock]):
         self.translator = translator
@@ -31,9 +35,50 @@ class Structurer:
     def build(self) -> List[Statement]:
         if not self.blocks:
             return []
+        decisions = self._terminal_decisions()
+        if decisions is not None:
+            return decisions
         start = self.blocks[0].start
         statements, _ = self._emit_region(start, None)
         return statements
+
+    def _terminal_decisions(self) -> Optional[List[Statement]]:
+        """Render a chain of tests whose taken edges each return or throw."""
+        decisions = []
+        for block in self.blocks:
+            term = block.terminator
+            if not term or not is_conditional(term.mnemonic):
+                break
+            decisions.append((block, parse_jump_target(term)))
+        count = len(decisions)
+        if count < 2 or count >= len(self.blocks):
+            return None
+        default_jump = self.blocks[count]
+        if not is_unconditional_jump(default_jump.terminator.mnemonic):
+            return None
+        default = parse_jump_target(default_jump.terminator)
+        arms = {block.start: block for block in self.blocks[count + 1:]}
+        targets = {target for _, target in decisions}
+        if set(arms) != targets | {default}:
+            return None
+        if any(block.terminator.mnemonic not in {"Return", "Throw", "ReThrow"}
+               for block in arms.values()):
+            return None
+
+        result = []
+        for block, target in decisions:
+            condition = self.translator.branch_expression(block.terminator, taken=True)
+            if condition is None:
+                return None
+            result.extend(self._translate(block.instructions[:-1]))
+            result.append(IfStatement(condition, self._translate(arms[target].instructions)))
+        result.extend(self._translate(default_jump.instructions[:-1]))
+        result.extend(self._translate(arms[default].instructions))
+        return result
+
+    def _translate(self, instructions: List[Instruction]) -> List[Statement]:
+        return [SimpleStatement(text) for item in instructions
+                if (text := self.translator.translate(item))]
 
     def _emit_region(
         self, start_offset: int, stop_offset: Optional[int]
@@ -78,10 +123,7 @@ class Structurer:
             return statements, block_idx + 1
 
         term = instructions[-1]
-        for instr in instructions[:-1]:
-            text = self.translator.translate(instr)
-            if text:
-                statements.append(SimpleStatement(text))
+        statements.extend(self._translate(instructions[:-1]))
 
         if is_conditional(term.mnemonic):
             target = parse_jump_target(term)
@@ -90,7 +132,7 @@ class Structurer:
                 condition = self.translator.branch_expression(term, taken=True)
                 if condition is None:
                     raise ValueError(f"unsupported branch condition {term.mnemonic}")
-                statements.append(IfStatement(condition, [SimpleStatement(loop_jump)]))
+                statements.append(IfStatement(condition, loop_jump))
                 return statements, block_idx + 1
             if not self._is_pending_raw_dispatch_target(block.start, target):
                 built = self._build_if(block_idx)
@@ -106,7 +148,7 @@ class Structurer:
         if is_loop_jump(term.mnemonic):
             transfer = self._loop_transfer(parse_jump_target(term))
             if transfer:
-                statements.append(SimpleStatement(transfer))
+                statements.extend(transfer)
             return statements, block_idx + 1
 
         if is_unconditional_jump(term.mnemonic):
@@ -114,7 +156,7 @@ class Structurer:
             if target is not None:
                 transfer = self._loop_transfer(target)
                 if transfer:
-                    statements.append(SimpleStatement(transfer))
+                    statements.extend(transfer)
                     return statements, block_idx + 1
                 statements.append(SimpleStatement(f"goto offset_{target}"))
                 if self._has_pending_raw_target_between(block.start, target):
@@ -136,13 +178,29 @@ class Structurer:
             statements.append(SimpleStatement(text))
         return statements, block_idx + 1
 
-    def _loop_transfer(self, target: Optional[int]) -> Optional[str]:
+    def _loop_transfer(self, target: Optional[int]) -> Optional[List[Statement]]:
+        if target is None or not self.active_loops:
+            return None
         for start in sorted(self.active_loops, reverse=True):
             region = self.loop_regions[start]
             if target == region.end:
-                return f"break loop_{start}"
+                return [SimpleStatement(f"break loop_{start}")]
             if target == region.start:
-                return f"continue loop_{start}"
+                return [SimpleStatement(f"continue loop_{start}")]
+
+        inner = self.loop_regions[max(self.active_loops)]
+        if target > inner.end:
+            # A labeled for-continue lands on the outer update, before its backedge.
+            index = self.offset_to_index.get(target)
+            if index is not None:
+                block = self.blocks[index]
+                term = block.terminator
+                if term and is_loop_jump(term.mnemonic):
+                    header = parse_jump_target(term)
+                    if header in self.active_loops and header < inner.start:
+                        update = self._translate(block.instructions[:-1])
+                        return [*update, SimpleStatement(f"continue loop_{header}")]
+            raise UnstructuredLoopExit(target)
         return None
 
     def _build_if(self, block_idx: int) -> Optional[Tuple[Statement, int]]:
@@ -189,7 +247,8 @@ class Structurer:
                 join_candidate = parse_jump_target(last_term)
                 if (
                     join_candidate and join_candidate > target
-                    and not self._loop_transfer(join_candidate)
+                    and (not self.active_loops
+                         or join_candidate < self.loop_regions[max(self.active_loops)].end)
                 ):
                     join_offset = max(join_offset, join_candidate)
 
@@ -236,3 +295,10 @@ def decompile_to_statements(
     blocks = build_basic_blocks(instructions)
     structurer = Structurer(translator, blocks)
     return structurer.build()
+
+
+def render_structured(
+    translator: InstructionTranslator, instructions: List[Instruction]
+) -> List[str]:
+    statements = decompile_to_statements(translator, instructions)
+    return [line for statement in statements for line in statement.render(1)]

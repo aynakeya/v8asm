@@ -3,6 +3,7 @@ def runtime_prelude() -> str:
 const __v8ctx = { slots: [] };
 const context_slot = __v8ctx.slots;
 const script_context = __v8ctx.slots;
+const __v8_call = Function.prototype.call.bind(Function.prototype.call);
 let context = null;
 let closure = undefined;
 
