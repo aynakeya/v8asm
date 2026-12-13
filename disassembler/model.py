@@ -29,6 +29,7 @@ class BytecodeArray:
     parameter_count: int
     register_count: int
     frame_size: int
+    incoming_register: int | None
     constant_pool: tuple[int | Reference, ...]
     handler_table_size: int
     handler_entries: tuple[tuple[int, int, int, int, int], ...]

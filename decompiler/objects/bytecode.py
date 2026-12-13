@@ -84,6 +84,7 @@ class V8BytecodeArray(V8HeapObject):
         super().__init__(address, i_type, lines)
         self.parameter_count: Optional[int] = None
         self.register_count: Optional[int] = None
+        self.incoming_register: Optional[int] = None
         self.frame_size: Optional[int] = None
         self.constant_pool_size: Optional[int] = None
         self.handler_table_size: Optional[int] = None

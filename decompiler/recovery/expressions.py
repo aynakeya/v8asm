@@ -8,6 +8,34 @@ from .common import _extract_indent, expression_statement, is_live_after
 from .cleanup import _is_pure_expression
 
 
+def compact_register_updates(lines: list[str]) -> list[str]:
+    """Keep the converted old value of a postfix update and the new ACCU value."""
+    out = []
+    for line in lines:
+        out.append(line)
+        if len(out) < 2:
+            continue
+        end = len(out) - 1
+        store = re.fullmatch(r"(r\d+) = ACCU", line.strip())
+        if store:
+            end -= 1
+        update = re.fullmatch(r"(\s*)(ACCU|r\d+) = (\+\+|--)ACCU", out[end])
+        if not update or (update[2] == "ACCU") != bool(store):
+            continue
+        indent, target, operator = update.groups()
+        if store:
+            target = store[1]
+        load = f"{indent}ACCU = {target}"
+        if end >= 1 and out[end - 1] == load:
+            out[end - 1:] = [f"{indent}ACCU = {operator}{target}"]
+        elif (end >= 3 and out[end - 3] == load
+              and out[end - 2] == f"{indent}ACCU = to_numeric(ACCU)"):
+            saved = re.fullmatch(r"(r\d+) = ACCU", out[end - 1].strip())
+            if saved and saved[1] != target:
+                out[end - 3:] = [f"{indent}{saved[1]} = {target}{operator}", load]
+    return out
+
+
 def compact_accumulator_expressions(lines: list[str]) -> list[str]:
     output: list[str] = []
     index = 0

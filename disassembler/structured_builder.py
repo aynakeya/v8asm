@@ -11,7 +11,7 @@ from .disassembler import (
     _target_object,
 )
 from .model import BytecodeArray, ParsedDisassembly
-from .serializer import Reference, SerializedObject
+from .serializer import Reference, SerializedObject, js_string_length
 from .structured_objects import StructuredObjectEncoder
 
 
@@ -74,10 +74,14 @@ def _root_literal(name: str | None) -> str | None:
     normalized = "".join(character for character in name.lower() if character.isalpha())
     if normalized == "theholevalue":
         return "HOLE"
-    numbers = {"nanvalue": "NaN", "infinityvalue": "Infinity",
-               "minusinfinityvalue": "-Infinity", "minuszerovalue": "-0"}
-    if normalized in numbers:
-        return numbers[normalized]
+    constants = {
+        "nanvalue": "NaN", "infinityvalue": "Infinity",
+        "minusinfinityvalue": "-Infinity", "minuszerovalue": "-0",
+        "iteratorsymbol": "Symbol.iterator", "asynciteratorsymbol": "Symbol.asyncIterator",
+        "classfieldssymbol": "class_fields_symbol",
+    }
+    if normalized in constants:
+        return constants[normalized]
     for literal in ("undefined", "null", "true", "false"):
         if normalized in {literal, f"{literal}value"}:
             return literal
@@ -104,6 +108,7 @@ class StructuredGraphBuilder:
         literal_types = {
             "CreateArrayLiteral": "ArrayBoilerplateDescription",
             "CreateObjectLiteral": "ObjectBoilerplateDescription",
+            "GetTemplateObject": "TemplateObjectDescription",
         }
         for array in self.parsed.arrays:
             registers = {}
@@ -112,7 +117,15 @@ class StructuredGraphBuilder:
                 self.parsed.header.flags_hash, self.parsed.runtime_variant
             )
             define_class_id = runtime_names.index("DefineClass")
-            boundaries = {_jump_target(item, array) for item in array.instructions}
+            # A computed static name can only continue past the prototype
+            # guard on one path. The throwing edge cannot change arguments.
+            static_error = runtime_names.index("ThrowStaticPrototypeError")
+            guards = {
+                jump.offset for jump, throw, after in zip(array.instructions, array.instructions[1:], array.instructions[2:])
+                if jump.name.startswith("JumpIfFalse") and throw.name.startswith("CallRuntime")
+                and throw.operands[0][1] == static_error and _jump_target(jump, array) == after.offset
+            }
+            boundaries = {_jump_target(item, array) for item in array.instructions if item.offset not in guards}
             for instruction in array.instructions:
                 if instruction.offset in boundaries:
                     registers.clear()
@@ -136,7 +149,7 @@ class StructuredGraphBuilder:
                     for kind, register in operands:
                         if kind in {"RegOut", "RegInOut"}:
                             registers.pop(register, None)
-                    if instruction.jump_mode or name.startswith("SwitchOn"):
+                    if (instruction.jump_mode and instruction.offset not in guards) or name.startswith("SwitchOn"):
                         registers.clear()
                 object_type = literal_types.get(instruction.name.split(".", 1)[0])
                 if object_type is None or not instruction.operands:
@@ -269,6 +282,7 @@ class StructuredGraphBuilder:
             parameter_count=array.parameter_count,
             register_count=array.register_count,
             frame_size=array.frame_size,
+            incoming_new_target_or_generator_register=array.incoming_register,
             constant_pool_address=_address(pool_address),
             handler_table_size=array.handler_table_size,
             handler_entries=[
@@ -345,7 +359,7 @@ class StructuredGraphBuilder:
             return result
 
         profile = self.parsed.profile
-        value = _profile_string(reference, profile, self.parsed.snapshot)
+        value = _profile_string(reference, profile, self.parsed.tagged_size, self.parsed.snapshot)
         root_name = None
         if reference.kind == "root" and reference.values:
             index = reference.values[0]
@@ -353,19 +367,17 @@ class StructuredGraphBuilder:
                 root_name = profile.root_names[index]
         literal = _root_literal(root_name)
         if value is not None:
+            length = js_string_length(value)
             evidence = (
                 "read_only_snapshot"
-                if reference.kind == "read_only"
-                and self.parsed.snapshot is not None
-                and len(reference.values) == 2
-                and self.parsed.snapshot.string_at(*reference.values) is not None
+                if reference.kind == "read_only" and self.parsed.snapshot is not None
                 else "profile_metadata"
             )
             result.update(
                 target_type="String",
                 type_evidence={"kind": evidence},
                 resolution=evidence,
-                description=f"<String[{len(value)}]>",
+                description=f"<String[{length}]>",
             )
             if address is not None:
                 self._put(
@@ -374,7 +386,7 @@ class StructuredGraphBuilder:
                         "type": "String",
                         "type_evidence": {"kind": evidence},
                         "value": value,
-                        "length": len(value),
+                        "length": length,
                         "external": True,
                         "provenance": result["source"],
                         "reference_kind": reference.kind,

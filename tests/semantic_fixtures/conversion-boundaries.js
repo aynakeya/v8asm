@@ -20,6 +20,15 @@ function negative(value) {
     return [typeof result, String(result)];
   } catch (error) { return [error.name]; }
 }
+function compareNil(value) {
+  return [value == null, value != undefined, value === null, value !== null,
+    value === undefined, value !== undefined];
+}
+function readIfPresent(holder) {
+  if (holder == null) return "missing-holder";
+  if (holder.selectedValue != null) return "has-value";
+  return "no-value";
+}
 function runConversions() {
   const events = [];
   let index = 0;
@@ -35,7 +44,17 @@ function runConversions() {
     valueOf() { events[index++] = "valueOf"; return {}; },
     toString() { events[index++] = "toString"; return "21"; }
   };
+  const holder = {
+    get selectedValue() {
+      events[index++] = "read-selected";
+      return 0;
+    }
+  };
   return {
+    comparisons: [compareNil(null), compareNil(undefined), compareNil(0), compareNil(false),
+      compareNil(""), compareNil(object), compareNil(Symbol("test"))],
+    conditions: [readIfPresent(null), readIfPresent(undefined), readIfPresent({}),
+      readIfPresent({ selectedValue: null }), readIfPresent(holder)],
     object: render(object), symbol: render(Symbol("input")),
     bigint: render(BigInt(17)), empty: new Empty().count,
     argument: new Empty(3).count,

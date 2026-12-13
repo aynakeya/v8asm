@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+from mmap import mmap
 
+from .legacy_snapshot import LegacyReadOnlyParser
 from .profiles import Profile
+from .serializer import string_encoding
 
 
 class _Reader:
@@ -45,55 +49,76 @@ class _Page:
 class ReadOnlySnapshot:
     version: str
     magic: int
-    checksum: int
+    checksum: int | None
     profile: Profile
     tagged_size: int
     pages: tuple[_Page, ...]
     area_start_offset: int
     static_roots: bool
     root_locations: dict[tuple[int, int], str]
+    legacy_strings: dict[int, str] | None = None
 
-    @classmethod
-    def parse(
-        cls, data: bytes, profile: Profile, tagged_size: int
-    ) -> ReadOnlySnapshot:
-        if tagged_size not in (4, 8):
-            raise ValueError("snapshot tagged_size must be 4 or 8")
-        if not profile.has_ro_snapshot_checksum:
-            raise ValueError(
-                f"V8 {profile.version} uses the legacy read-only snapshot format, "
-                "which disassembler does not support"
-            )
-        if len(data) < 88:
+    @staticmethod
+    def read_section(
+        data: bytes | mmap, profile: Profile, expected_checksum: int | None = None,
+    ) -> tuple[str, int, int | None, bytes]:
+        legacy = not profile.has_ro_snapshot_checksum
+        if legacy and not profile.root_layout_version:
+            raise ValueError("legacy snapshots require --version with an exact Node root layout")
+        version_start = 12 if legacy else 16
+        base = 0
+        if data[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe") or data[:2] == b"MZ":
+            if legacy:
+                marker = profile.root_layout_version.encode("ascii").ljust(64, b"\0")
+            elif expected_checksum is not None:
+                marker = expected_checksum.to_bytes(4, "little") + profile.version.encode("ascii")
+            else:
+                raise ValueError("an embedded snapshot requires the cached-data read-only checksum")
+            base = data.find(marker, 12) - 12
+            if base < 0:
+                raise ValueError(f"no embedded snapshot matching V8 {profile.version} and the cache header")
+        offsets = base + version_start + 64
+        if len(data) < offsets + 8:
             raise ValueError("snapshot blob is shorter than its V8 header")
-
-        version = data[16:80].split(b"\0", 1)[0].decode("ascii", errors="strict")
-        if version.split("-", 1)[0] != profile.version:
+        version = data[base + version_start:offsets].split(b"\0", 1)[0].decode("ascii")
+        if version.split("-", 1)[0] != profile.version or (legacy and version != profile.root_layout_version):
             raise ValueError(
                 f"snapshot V8 version {version or '<empty>'} does not match "
-                f"profile {profile.version}"
+                f"profile {profile.root_layout_version or profile.version}"
             )
-        read_only_offset = int.from_bytes(data[80:84], "little")
-        shared_heap_offset = int.from_bytes(data[84:88], "little")
-        if not 88 <= read_only_offset < shared_heap_offset <= len(data):
+        read_only_offset = base + int.from_bytes(data[offsets:offsets + 4], "little")
+        shared_heap_offset = base + int.from_bytes(data[offsets + 4:offsets + 8], "little")
+        if not offsets + 8 <= read_only_offset < shared_heap_offset <= len(data):
             raise ValueError("snapshot read-only section offsets are invalid")
-        if read_only_offset + 8 > shared_heap_offset:
-            raise ValueError("snapshot read-only section has no data header")
-
-        magic = int.from_bytes(
-            data[read_only_offset : read_only_offset + 4], "little"
-        )
-        payload_size = int.from_bytes(
-            data[read_only_offset + 4 : read_only_offset + 8], "little"
-        )
         payload_start = read_only_offset + 8
+        if payload_start > shared_heap_offset:
+            raise ValueError("snapshot read-only section has no data header")
+        magic = int.from_bytes(data[read_only_offset:read_only_offset + 4], "little")
+        payload_size = int.from_bytes(data[read_only_offset + 4:payload_start], "little")
         payload_end = payload_start + payload_size
         if payload_end > shared_heap_offset:
             raise ValueError("snapshot read-only payload exceeds its section")
+        checksum = None if legacy else int.from_bytes(data[base + 12:base + 16], "little")
+        return version, magic, checksum, data[payload_start:payload_end]
 
-        pages, static_roots, roots = cls._parse_heap_image(
-            data[payload_start:payload_end], profile, tagged_size
-        )
+    @classmethod
+    def parse(
+        cls, data: bytes | mmap, profile: Profile, tagged_size: int,
+        expected_checksum: int | None = None,
+    ) -> ReadOnlySnapshot:
+        if tagged_size not in (4, 8):
+            raise ValueError("snapshot tagged_size must be 4 or 8")
+        version, magic, checksum, payload = cls.read_section(data, profile, expected_checksum)
+        if not profile.has_ro_snapshot_checksum:
+            layout = profile.legacy_snapshot
+            if (not layout or tagged_size != layout["tagged_size"]
+                    or hashlib.sha256(payload).hexdigest() != layout["payload_sha256"]):
+                raise ValueError(f"no verified legacy snapshot layout for {version} and this payload")
+            strings = LegacyReadOnlyParser(payload, profile, tagged_size).strings()
+            return cls(version, magic, None, profile, tagged_size, (), layout["area_start_offset"],
+                       False, {}, strings)
+
+        pages, static_roots, roots = cls._parse_heap_image(payload, profile, tagged_size)
         root_locations = cls._root_locations(
             roots, profile, tagged_size, len(pages)
         )
@@ -109,7 +134,7 @@ class ReadOnlySnapshot:
         return cls(
             version=version,
             magic=magic,
-            checksum=int.from_bytes(data[12:16], "little"),
+            checksum=checksum,
             profile=profile,
             tagged_size=tagged_size,
             pages=pages,
@@ -237,6 +262,8 @@ class ReadOnlySnapshot:
         return locations
 
     def string_at(self, page_index: int, chunk_offset: int) -> str | None:
+        if self.legacy_strings is not None:
+            return self.legacy_strings.get(chunk_offset - self.area_start_offset) if page_index == 0 else None
         if not 0 <= page_index < len(self.pages):
             return None
         offset = chunk_offset - self.area_start_offset
@@ -253,7 +280,8 @@ class ReadOnlySnapshot:
         else:
             map_page, map_offset = self._decode_reference(raw_map)
             map_name = self.root_locations.get((map_page, map_offset))
-        if map_name is None or not self._is_sequential_string_map(map_name):
+        encoding = string_encoding(map_name)
+        if encoding is None:
             return None
 
         length_offset = offset + self.tagged_size + 4
@@ -262,29 +290,15 @@ class ReadOnlySnapshot:
         )
         if length > 16 * 1024 * 1024:
             return None
-        width = 1 if "OneByte" in map_name else 2
+        width, codec = encoding
         data_start = offset + header_size
         data_end = data_start + length * width
         if data_end > len(page.data) or not all(page.present[data_start:data_end]):
             return None
-        encoding = "latin-1" if width == 1 else "utf-16-le"
-        try:
-            return page.data[data_start:data_end].decode(encoding)
-        except UnicodeDecodeError:
-            return None
+        return page.data[data_start:data_end].decode(codec, "surrogatepass")
 
     def _decode_reference(self, encoded: int) -> tuple[int, int]:
         version = tuple(map(int, self.profile.version.split(".")[:2]))
         page_index_bits = 14 if version >= (13, 2) else 5
         page_mask = (1 << page_index_bits) - 1
         return encoded & page_mask, (encoded >> page_index_bits) * self.tagged_size
-
-    @staticmethod
-    def _is_sequential_string_map(name: str) -> bool:
-        if "StringMap" not in name or not (
-            "OneByte" in name or "TwoByte" in name
-        ):
-            return False
-        return not any(
-            kind in name for kind in ("Cons", "External", "Sliced", "Thin")
-        )

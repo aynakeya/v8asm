@@ -37,7 +37,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--snapshot-blob",
-        help="resolve read-only strings from a matching V8 startup snapshot",
+        help="resolve read-only strings from a matching V8 startup snapshot or Node executable",
     )
     parser.add_argument(
         "--payload-offset",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -74,21 +75,23 @@ def static_snapshot_blob(
 
 
 def snapshot_container(
-    version: str, magic: int, checksum: int, payload: bytes
+    version: str, magic: int, checksum: int | None, payload: bytes
 ) -> bytes:
     header = bytearray(96)
     header[0:4] = (1).to_bytes(4, "little")
     header[4:8] = (1).to_bytes(4, "little")
-    header[12:16] = checksum.to_bytes(4, "little")
-    version_bytes = version.encode("ascii")
-    header[16 : 16 + len(version_bytes)] = version_bytes
+    version_start = 12
+    if checksum is not None:
+        header[12:16] = checksum.to_bytes(4, "little")
+        version_start = 16
+    offsets = version_start + 64
+    header[version_start:offsets] = version.encode("ascii").ljust(64, b"\0")
     startup = magic.to_bytes(4, "little") + (0).to_bytes(4, "little")
     read_only_offset = len(header) + len(startup)
     read_only = magic.to_bytes(4, "little") + len(payload).to_bytes(4, "little") + payload
     shared_heap_offset = read_only_offset + len(read_only)
-    header[80:84] = read_only_offset.to_bytes(4, "little")
-    header[84:88] = shared_heap_offset.to_bytes(4, "little")
-    header[88:92] = shared_heap_offset.to_bytes(4, "little")
+    header[offsets:offsets + 4] = read_only_offset.to_bytes(4, "little")
+    header[offsets + 4:offsets + 12] = shared_heap_offset.to_bytes(4, "little") * 2
     return bytes(header) + startup + read_only
 
 
@@ -184,13 +187,23 @@ class OfflineDisassemblerTests(unittest.TestCase):
         self.assertEqual(root["resolution"], "profile_metadata")
         self.assertEqual(root["literal"], "undefined")
 
-        offset, value = next(iter(parsed.profile.read_only_strings.items()))
+        # A static-root offset has no meaning in an uncompressed build.
+        offset = next(iter(parsed.profile.read_only_strings))
         read_only = builder._reference(Reference("read_only", (0, offset)))
         self.assertEqual(read_only["source"]["kind"], "read_only_heap")
         self.assertEqual(read_only["source"]["id"], f"read_only_heap:0:{offset}")
+        self.assertEqual(read_only["resolution"], "external_identity")
+        self.assertEqual(read_only["target_type"], "ReadOnlyObject")
+
+        compressed = parse_disassembly_file(
+            ROOT / "tests" / "fixtures" / "electron-13.2.152.41.jsc", version="13.2.152.41"
+        )
+        compressed_builder = StructuredGraphBuilder(compressed)
+        offset, value = next(iter(compressed.profile.read_only_strings.items()))
+        read_only = compressed_builder._reference(Reference("read_only", (0, offset)))
         self.assertEqual(read_only["resolution"], "profile_metadata")
         self.assertEqual(read_only["target_type"], "String")
-        self.assertEqual(builder.records[read_only["address"]]["value"], value)
+        self.assertEqual(compressed_builder.records[read_only["address"]]["value"], value)
 
         for reference_kind, source_kind in (
             ("startup_cache", "startup_object_cache"),
@@ -345,6 +358,32 @@ class OfflineDisassemblerTests(unittest.TestCase):
         self.assertFalse(snapshot.static_roots)
         self.assertEqual(snapshot.string_at(0, 528), "node")
 
+    def test_legacy_snapshot_requires_verified_payload_before_resolving_strings(self) -> None:
+        version = "10.2.154.26-node.39"
+        profile = load_profiles().by_version(version)
+        tags = profile.serializer_tags
+        string_map = tags["RootArrayConstants"] + profile.root_names.index("one_byte_internalized_string_map")
+        # Two maps, then a three-slot string in the read-only object cache.
+        payload = (
+            bytes([tags["NewObject"]]) + encode_uint30(2) + bytes([tags["NewMetaMap"]])
+            + (bytes([tags["FixedRawData"]]) + bytes(8)) * 2
+            + bytes([tags["Synchronize"], tags["NewObject"]]) + encode_uint30(3)
+            + bytes([string_map, tags["FixedRawData"] + 1])
+            + bytes(4) + (4).to_bytes(4, "little") + b"test" + bytes(4)
+            + bytes([tags["Synchronize"]])
+        )
+        blob = snapshot_container(version, 42, None, payload)
+        with self.assertRaisesRegex(ValueError, "no verified legacy snapshot layout"):
+            ReadOnlySnapshot.parse(blob, profile, 8)
+
+        layout = dict(profile.legacy_snapshot, payload_sha256=hashlib.sha256(payload).hexdigest())
+        verified = replace(profile, legacy_snapshot=layout)
+        snapshot = ReadOnlySnapshot.parse(blob, verified, 8)
+        self.assertIsNone(snapshot.checksum)
+        self.assertEqual(snapshot.string_at(0, layout["area_start_offset"] + 32), "test")
+        with self.assertRaisesRegex(ValueError, "no verified legacy snapshot layout"):
+            ReadOnlySnapshot.parse(blob, verified, 4)
+
     def test_snapshot_is_checked_before_disassembly(self) -> None:
         cache = (ROOT / "samples" / "main.d8.jsc").read_bytes()
         profile = load_profiles().by_hash(int.from_bytes(cache[4:8], "little"))
@@ -368,11 +407,15 @@ class OfflineDisassemblerTests(unittest.TestCase):
         expected = disassemble_bytes(cache)
         actual = disassemble_bytes(cache, snapshot_blob=blob)
         self.assertEqual(bytecode_blobs(actual), bytecode_blobs(expected))
+        executable = b"\x7fELF" + bytes(60)
+        self.assertEqual(disassemble_bytes(cache, snapshot_blob=executable + blob), actual)
 
         bad_blob = bytearray(blob)
         bad_blob[12:16] = (0xDEADBEEF).to_bytes(4, "little")
         with self.assertRaisesRegex(ValueError, "checksum.*does not match"):
             disassemble_bytes(cache, snapshot_blob=bytes(bad_blob))
+        with self.assertRaisesRegex(ValueError, "no embedded snapshot matching"):
+            disassemble_bytes(cache, snapshot_blob=executable + bad_blob)
 
     def test_resolves_serializer_forward_reference(self) -> None:
         profile = load_profiles().by_version("13.4.114.21")

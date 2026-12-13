@@ -26,18 +26,19 @@ const source = fs.readFileSync(0, "utf8");
 const sandbox = {};
 vm.createContext(sandbox);
 
-let report;
-try {
-  vm.runInContext(source, sandbox, { timeout: 2000 });
-  report = { status: "ok", value: sandbox.__semantic_result };
-} catch (error) {
-  report = {
-    status: "throw",
-    name: error && error.name,
-    message: error && error.message,
-  };
+async function observe() {
+  try {
+    vm.runInContext(source, sandbox, { timeout: 2000 });
+    return { status: "ok", value: await sandbox.__semantic_result };
+  } catch (error) {
+    return {
+      status: "throw",
+      name: error && error.name,
+      message: error && error.message,
+    };
+  }
 }
-process.stdout.write(JSON.stringify(report));
+observe().then(report => process.stdout.write(JSON.stringify(report)));
 """
 
 
@@ -52,6 +53,7 @@ def observe_javascript(source: str) -> dict[str, object]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
+        timeout=5,
     )
     if result.returncode != 0:
         raise AssertionError(
@@ -77,15 +79,19 @@ def decompile_fixture(name: str) -> str:
 
 
 class SemanticEquivalenceTests(unittest.TestCase):
-    def assert_fixture_equivalent(self, name: str, cache_name: str | None = None) -> None:
+    def assert_fixture_equivalent(self, name: str, cache_name: str | None = None) -> str:
         source = (FIXTURES / f"{name}.js").read_text(encoding="utf-8")
         recovered = decompile_fixture(cache_name or name)
         self.assertNotIn("// WARNING:", recovered)
+        expected = observe_javascript(source)
+        self.assertEqual(expected["status"], "ok", expected)
+        self.assertIn("value", expected)
         self.assertEqual(
-            observe_javascript(recovered),
-            observe_javascript(source),
+            json.dumps(observe_javascript(recovered)),
+            json.dumps(expected),
             msg=f"semantic mismatch for {name}\n\n{recovered}",
         )
+        return recovered
 
     def test_call_receiver_and_evaluation_order(self) -> None:
         for suffix in ("", "-10.2.154.26"):
@@ -95,7 +101,8 @@ class SemanticEquivalenceTests(unittest.TestCase):
     def test_string_switch_routing_and_fallthrough(self) -> None:
         for suffix in ("", "-10.2.154.26"):
             with self.subTest(version=suffix):
-                self.assert_fixture_equivalent("switch-routing", "switch-routing" + suffix)
+                recovered = self.assert_fixture_equivalent("switch-routing", "switch-routing" + suffix)
+                self.assertIn('case "new-item":', recovered)
 
     def test_property_reads_preserve_getters_and_order(self) -> None:
         for suffix in FEATURE_CACHE_SUFFIXES:
@@ -140,6 +147,16 @@ class SemanticEquivalenceTests(unittest.TestCase):
             with self.subTest(version=suffix):
                 self.assert_fixture_equivalent("exception-completions", "exception-completions" + suffix)
 
+    def test_async_completion_order_and_errors(self) -> None:
+        for suffix in FEATURE_CACHE_SUFFIXES:
+            with self.subTest(version=suffix):
+                self.assert_fixture_equivalent("async-flow", "async-flow" + suffix)
+
+    def test_generator_resume_delegation_and_cleanup(self) -> None:
+        for suffix in FEATURE_CACHE_SUFFIXES:
+            with self.subTest(version=suffix):
+                self.assert_fixture_equivalent("generator-flow", "generator-flow" + suffix)
+
     def test_class_constructor_methods_and_accessors(self) -> None:
         for suffix in FEATURE_CACHE_SUFFIXES:
             with self.subTest(version=suffix):
@@ -156,7 +173,21 @@ class SemanticEquivalenceTests(unittest.TestCase):
     def test_branches_and_loop_transfers(self) -> None:
         for suffix in FEATURE_CACHE_SUFFIXES:
             with self.subTest(version=suffix):
-                self.assert_fixture_equivalent("control-flow", "control-flow" + suffix)
+                recovered = self.assert_fixture_equivalent("control-flow", "control-flow" + suffix)
+                # Both paths of the left disjunction share this right operand.
+                self.assertEqual(recovered.count('"right-c"'), 1)
+
+    def test_for_in_keys_and_iteration_effects(self) -> None:
+        for suffix in FEATURE_CACHE_SUFFIXES:
+            with self.subTest(version=suffix):
+                recovered = self.assert_fixture_equivalent("for-in", "for-in" + suffix)
+                self.assertRegex(recovered, r"for \([^)]+ in [^)]+\)")
+
+    def test_for_of_exit_values_and_iterator_close(self) -> None:
+        for suffix in FEATURE_CACHE_SUFFIXES:
+            with self.subTest(version=suffix):
+                recovered = self.assert_fixture_equivalent("for-of", "for-of" + suffix)
+                self.assertRegex(recovered, r"for \([^)]+ of [^)]+\)")
 
     def test_optional_chain_and_nullish_evaluation(self) -> None:
         self.assert_fixture_equivalent("optional-nullish")

@@ -15,8 +15,12 @@ from .parser import parse_objects
 from .recovery.propagation import simplify_lines
 from .recovery.file import postprocess_source_file
 from .recovery.destructuring import recover_object_rest
+from .recovery.forof import render_for_of
+from .recovery.generators import recover_async_function, recover_generator
 from .recovery.literals import recover_object_literals
-from .recovery.classes import recover_classes
+from .recovery.logical import simplify_control_flow
+from .recovery.classes import recover_classes, recover_super_calls
+from .recovery.common import FUNCTION_HEADER, MEMBER_KINDS, METHOD_PREFIX, code_tokens
 from .runtime import runtime_prelude
 from .structured import load_structured_objects
 from .statements import INDENT, indent_lines
@@ -62,11 +66,14 @@ def _sanitize_identifier(name: str, fallback: str) -> str:
     return cleaned
 
 
-def _format_register_locals(bytecode: V8BytecodeArray, body: List[str]) -> List[str]:
-    used = set(re.findall(r"\b(?:ACCU|r\d+)\b", "\n".join(body)))
+def _format_register_locals(
+    bytecode: V8BytecodeArray, body: List[str], *, new_target: int | None
+) -> List[str]:
+    used = set(re.findall(r"\b(?:ACCU|r\d+)\b", code_tokens("\n".join(body))))
     lines = ["  let ACCU;"] if "ACCU" in used else []
     registers = ", ".join(
-        f"r{index}" for index in range(bytecode.register_count or 0)
+        f"r{index} = new.target" if index == new_target else f"r{index}"
+        for index in range(bytecode.register_count or 0)
         if f"r{index}" in used
     )
     if registers:
@@ -119,9 +126,9 @@ def _render_source(
     instructions: List[Instruction],
 ) -> List[str]:
     try:
-        recovered = render_simple_try_catch(
-            context, bytecode, translator, instructions
-        )
+        recovered = render_for_of(translator, instructions)
+        if recovered is None:
+            recovered = render_simple_try_catch(context, bytecode, translator, instructions)
         if recovered is None:
             if bytecode.handler_entries or any(item.mnemonic == "SwitchOnSmiNoFeedback" for item in instructions):
                 return render_dispatch(translator, instructions)
@@ -152,7 +159,8 @@ def decompile_bytecode(
     else:
         function_name = f"bytecode_{bytecode.address:012x}"
 
-    header = f"function {function_name}({_format_params(context, bytecode)}) {{"
+    signature = f"{function_name}({_format_params(context, bytecode)}) {{"
+    header = "function " + signature
     metadata = (
         f"  // Bytecode 0x{bytecode.address:012x} "
         f"params={bytecode.parameter_count} "
@@ -174,19 +182,42 @@ def decompile_bytecode(
         if linear:
             body_lines = _render_linear(translator, instructions)
         else:
+            if owner and owner.func_kind in {"AsyncFunction", "AsyncArrowFunction", "AsyncConciseMethod", "StaticAsyncConciseMethod"}:
+                recovered = recover_async_function(translator, instructions)
+                if recovered is not None:
+                    bytecode, instructions = recovered
+                    translator.bytecode = bytecode
+                    header = "async " + header
+                else:
+                    notes.append("  // WARNING: unrecognized async function protocol; retaining bytecode operations")
             normalization = normalize_source_instructions(
                 context, bytecode, instructions
             )
             instructions = normalization.instructions
+            if translator.derived:
+                instructions = recover_super_calls(translator, instructions)
             lexical_declarations = list(
                 normalization.lexical_declarations
             )
             nested_functions, class_expansions = recover_classes(
                 context, bytecode, translator, instructions, nested_functions
             )
-            body_lines = _render_source(
-                context, bytecode, translator, instructions
-            )
+            dispatch = None
+            if owner and owner.func_kind in {
+                "GeneratorFunction", "ConciseGeneratorMethod", "StaticConciseGeneratorMethod",
+                "AsyncGeneratorFunction", "AsyncConciseGeneratorMethod", "StaticAsyncConciseGeneratorMethod",
+            }:
+                asynchronous = "Async" in owner.func_kind
+                generator = recover_generator(translator, instructions, asynchronous)
+                if generator is not None:
+                    instructions, dispatch = generator
+                    header = ("async function* " if asynchronous else "function* ") + signature
+                else:
+                    notes.append("  // WARNING: unrecognized generator protocol; retaining bytecode operations")
+            if dispatch:
+                body_lines = render_dispatch(translator, instructions, generator=dispatch)
+            else:
+                body_lines = _render_source(context, bytecode, translator, instructions)
     except RecursionError:
         notes.append(
             "  // WARNING: structurer recursion overflow, "
@@ -214,13 +245,23 @@ def decompile_bytecode(
     if not linear and not notes:
         kinds = {name: function.func_kind for name, function in nested_owners.items()}
         body_lines = recover_object_rest(body_lines)
+        body_lines = simplify_control_flow(body_lines)
         body_lines, nested_functions = recover_object_literals(body_lines, nested_functions, kinds)
 
     body: List[str] = [metadata]
     body.extend(_format_captures(context, bytecode))
     if as_script:
         lexical_declarations = context.script_context_declarations(bytecode) + lexical_declarations
-    body.extend(_format_register_locals(bytecode, body_lines))
+    # Generators use the same incoming register for their resume state.
+    new_target = None
+    if not linear and not as_script and owner and owner.func_kind in {
+        "NormalFunction", "BaseConstructor", "DefaultBaseConstructor",
+        "DerivedConstructor", "DefaultDerivedConstructor",
+    }:
+        new_target = bytecode.incoming_register
+    body.extend(_format_register_locals(bytecode, body_lines, new_target=new_target))
+    if not linear and translator.derived and any("__v8_receiver" in line for line in body_lines):
+        body.append("  let __v8_receiver = HOLE;")
     block_variables = [context.scope_variable(scope.address)
                        for scope in context.bytecode_scopes.get(bytecode.address, ())
                        if context.uses_scope_cell(scope.address)]
@@ -240,15 +281,13 @@ def decompile_bytecode(
     if linear or notes:
         body.extend(_format_constant_pool(context, bytecode))
     for nested in nested_functions or ():
-        declaration = re.match(r"function ([\w$]+)\((.*)\) \{", nested)
+        declaration = FUNCTION_HEADER.match(nested)
         function = nested_owners.get(declaration[1]) if declaration else None
         child = context.get_object(function.trusted_function_data.address) if function and function.trusted_function_data else None
         scopes = context.closure_scope_variables(child) if child and not linear else []
         if scopes:
             nested = _closure_factory(context, function, nested, scopes)
-        elif not linear and function and function.func_kind in {
-            "ConciseMethod", "GetterFunction", "SetterFunction"
-        }:
+        elif not linear and function and function.func_kind in MEMBER_KINDS:
             # An unmerged method is still not a constructor. Keep its callable
             # identity and original name instead of emitting a normal function.
             name = function.name_value
@@ -257,7 +296,7 @@ def decompile_bytecode(
             key = json.dumps(name)
             nested = "\n".join([
                 f"const {declaration[1]} = {{",
-                f"  [{key}]({declaration[2]}) {{",
+                f"  {METHOD_PREFIX.get(function.func_kind, '')}[{key}]({declaration[2]}) {{",
                 *indent_lines(nested.splitlines()[1:-1]),
                 "  }",
                 f"}}[{key}];",
@@ -315,14 +354,15 @@ def _decompile_function_tree(
 def _closure_factory(context, owner, rendered, scopes):
     name = context.get_function_name(owner)
     parts = rendered.splitlines()
-    declaration = re.match(r"function ([\w$]+)\((.*)\) \{", parts[0])
-    if owner.func_kind in {"ConciseMethod", "GetterFunction", "SetterFunction"}:
+    declaration = FUNCTION_HEADER.match(parts[0])
+    if owner.func_kind in MEMBER_KINDS:
         key = json.dumps(owner.name_value or "")
-        parts = ["return {", f"  [{key}]({declaration[2]}) {{",
+        parts = ["return {", f"  {METHOD_PREFIX.get(owner.func_kind, '')}[{key}]({declaration[2]}) {{",
                  *indent_lines(parts[1:-1]), "  }", f"}}[{key}];"]
-    elif owner.func_kind == "ArrowFunction":
+    elif owner.func_kind in {"ArrowFunction", "AsyncArrowFunction"}:
         key = json.dumps(owner.name_value or "")
-        parts = [f"return {{ [{key}]: ({declaration[2]}) => {{",
+        prefix = "async " if owner.func_kind == "AsyncArrowFunction" else ""
+        parts = [f"return {{ [{key}]: {prefix}({declaration[2]}) => {{",
                  *indent_lines(parts[1:-1]), f"}} }}[{key}];"]
     else:
         parts[0] = "return " + parts[0]

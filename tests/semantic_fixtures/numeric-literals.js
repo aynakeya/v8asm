@@ -17,6 +17,7 @@ function literalArrays() {
     [,,],
     [,,,,,,,,,,,,,,,,,,,,,],
     ["repeat-value", "repeat-value", "repeat-value"],
+    [0n, 42n, -13n, 0xffffffffffffffffffffffffffffffffn],
   ];
 }
 function numericLiterals() {
@@ -28,11 +29,13 @@ function numericLiterals() {
     described[index] = describeNumericArray(other[index]);
   }
   const scalar = 1.125e100;
+  const large = 9007199254740993n;
   const object = { decimal: 13.75, negativeZero: -0 };
   return {
     described,
     independent: other[0][0] === 1.25,
     scalar: String(scalar),
+    largeValues: [typeof large, String(large * large - 1n), String(-large)],
     object: describeNumericArray([object.decimal, object.negativeZero, 1e400, -1e400]),
   };
 }

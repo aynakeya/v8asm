@@ -7,6 +7,7 @@ import argparse
 import ast
 import hashlib
 import json
+import mmap
 import re
 import subprocess
 from pathlib import Path
@@ -32,6 +33,12 @@ VERSIONS = (
 )
 
 ROOT_LAYOUT_SOURCES = {
+    "10.2.154.26-node.39": {
+        "repository": "https://github.com/nodejs/node",
+        "revision": "v18.20.8",
+        "v8_path": "deps/v8",
+        "static_roots": False,
+    },
     "11.3.244.8-node.38": {
         "repository": "https://github.com/nodejs/node",
         "revision": "v20.20.2",
@@ -241,11 +248,14 @@ def parse_bytecode_array_layout(source: str) -> dict[str, object]:
         return names.index(name) - length_index
 
     parameter_type = types["parameter_size"]
+    scalars = names[names.index("frame_size"):names.index("incoming_new_target_or_generator_register")]
+    incoming_offset = sum(int(re.fullmatch(r"u?int(\d+)", types[name])[1]) // 8 for name in scalars)
     return {
         "constant_pool_slot_delta": delta("constant_pool"),
         "handler_table_slot_delta": delta("handler_table"),
         "source_position_table_slot_delta": delta("source_position_table"),
         "frame_size_slot_delta": delta("frame_size"),
+        "incoming_register_offset_from_frame": incoming_offset,
         "parameter_encoding": "count_u16" if "uint16" in parameter_type else "size_i32",
     }
 
@@ -323,6 +333,19 @@ def _context_header_lengths(source: str) -> tuple[int, int]:
     fields = re.findall(r"\b[A-Z][A-Z0-9_]*\s*(?:=[^,]+)?\s*,", prefix)
     minimum = len(fields)
     return minimum, minimum + 1
+
+
+def parse_native_context_calls(source: str) -> dict[int, str]:
+    body = macro_body(source, "NATIVE_CONTEXT_FIELDS")
+    if "NATIVE_CONTEXT_INTRINSIC_FUNCTIONS(V)" in body:
+        body = body.replace("NATIVE_CONTEXT_INTRINSIC_FUNCTIONS(V)",
+                            macro_body(source, "NATIVE_CONTEXT_INTRINSIC_FUNCTIONS"))
+    _, start = _context_header_lengths(source)
+    names = [call[0] for call in macro_calls(body)]
+    return {start + names.index(name): label for name, label in (
+        ("REFLECT_APPLY_INDEX", "Reflect.apply"),
+        ("REFLECT_CONSTRUCT_INDEX", "Reflect.construct"),
+    )}
 
 
 def parse_scope_info_layout(
@@ -462,6 +485,8 @@ def parse_scope_info_layout(
         "local_initialization_shift": property_shifts["init_flag"],
         "local_initialization_mask": (1 << property_widths["init_flag"]) - 1,
         "needs_initialization_value": init_names.index("kNeedsInitialization"),
+        "local_parameter_shift": property_shifts["parameter_number"],
+        "local_parameter_mask": (1 << property_widths["parameter_number"]) - 1,
     }
 
 
@@ -506,8 +531,8 @@ def parse_root_metadata(
     heap_symbols_source: str,
     accessors_source: str,
     roots_source: str,
-    static_roots_source: str | None,
-) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    static_roots_source: str | None = None,
+) -> tuple[list[str], dict[str, str], dict[str, str], dict[str, str], int | None]:
     source = "\n".join((heap_symbols_source, accessors_source, roots_source))
     source = re.sub(r"^\s*#\s*include[^\n]*\n", "", source, flags=re.MULTILINE)
     definitions = """
@@ -638,6 +663,36 @@ def parse_handler_table_layout(source: str) -> dict[str, int]:
     return result
 
 
+def parse_dictionary_layout(table: str, dictionaries: str) -> dict[str, object]:
+    def constant(body, name):
+        return int(re.search(rf"\bk{name}\s*=\s*(\d+);", body)[1])
+
+    layout = {
+        "capacity_index": constant(table, "CapacityIndex"),
+        "prefix_start": constant(table, "PrefixStartIndex"),
+    }
+    index_shape = re.search(r"class NameToIndexShape\s*:[^{]+\{(.*?)\n\};", table, re.S)[1]
+    layout["name_to_index"] = {
+        "prefix_size": constant(index_shape, "PrefixSize"),
+        "entry_size": constant(index_shape, "EntrySize"),
+        "key_index": constant(table, "EntryKeyIndex"),
+        "value_index": constant(index_shape, "EntryValueIndex"),
+    }
+    for name in ("Name", "Number"):
+        shape = re.search(rf"class {name}DictionaryShape\s*:[^{{]+\{{(.*?)\n\}};", dictionaries, re.S)[1]
+        body = re.search(rf"class (?:V8_EXPORT_PRIVATE )?{name}Dictionary\s*:[^{{]+\{{(.*?)\n\}};", dictionaries, re.S)[1]
+        fields = {
+            constant(table, "EntryKeyIndex"): "key",
+            constant(body, "EntryValueIndex"): "value",
+            constant(body, "EntryDetailsIndex"): "details",
+        }
+        layout[name.lower()] = {
+            "prefix_size": constant(shape, "PrefixSize"),
+            "fields": [fields[index] for index in range(constant(shape, "EntrySize"))],
+        }
+    return layout
+
+
 def parse_class_boilerplate_layout(source: str, descriptors: str, structs: str, properties: str) -> dict[str, object]:
     body = source.split("class ClassBoilerplate :", 1)[1]
     names = re.findall(r"V\(k(\w+)Offset,\s*kTaggedSize\)", body)
@@ -676,8 +731,13 @@ def parse_class_boilerplate_layout(source: str, descriptors: str, structs: str, 
         raise ValueError("class boilerplate layout not found")
     kind = re.search(r"KindField\s*=\s*base::BitField<PropertyKind,\s*(\d+),\s*(\d+)>", properties)
     accessor = re.search(r"enum class PropertyKind\s*\{[^}]*kAccessor\s*=\s*(\d+)", properties)
+    kinds = re.search(r"enum ValueKind\s*\{([^}]+)\}", body)[1]
+    computed = re.search(r"V\(ValueKindBits, ValueKind, (\d+), _\).*?V\(KeyIndexBits, unsigned, (\d+), _\)", body, re.S)
     return {
         "slots": slots, "arguments": arguments,
+        "computed_kinds": re.findall(r"k(\w+)", kinds),
+        "computed_key_shift": int(computed[1]),
+        "computed_key_mask": (1 << int(computed[2])) - 1,
         "descriptor_header_slots": tagged_slots, "descriptor_header_bytes": raw_size,
         "descriptor_count_offset": count_offset, "descriptor_fields": entry_fields,
         "descriptor_capacity_offset": capacity_offset,
@@ -687,23 +747,40 @@ def parse_class_boilerplate_layout(source: str, descriptors: str, structs: str, 
     }
 
 
-def parse_number_layout(heap: str, primitive: str, arrays: str, number: str, globals_source: str) -> dict[str, object]:
-    def fields(source, name, parent):
-        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
-        match = re.search(rf"extern class {name} extends {parent}\s*\{{(.*?)\}}", source, re.DOTALL)
-        if match is None:
-            raise ValueError(f"{name} Torque layout not found")
-        return re.findall(r"(\w+)(?:\[\w+\])?\s*:\s*(\w+)\s*;", match[1])
+def _torque_fields(source: str, name: str, parent: str) -> list[tuple[str, str]]:
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
+    match = re.search(rf"extern class {name} extends {parent}\s*\{{(.*?)\}}", source, re.DOTALL)
+    if match is None:
+        raise ValueError(f"{name} Torque layout not found")
+    return re.findall(r"(\w+)(?:\[\w+\])?\s*:\s*(\w+)\s*;", match[1])
 
-    heap_fields = fields(heap, "HeapObject", "StrongTagged")
-    primitive_fields = fields(primitive, "PrimitiveHeapObject", "HeapObject")
-    array_fields = fields(arrays, "FixedArrayBase", "HeapObject")
-    double_fields = fields(arrays, "FixedDoubleArray", "FixedArrayBase")
-    number_fields = fields(number, "HeapNumber", "PrimitiveHeapObject")
+
+def parse_template_object_layout(source: str) -> dict[str, int]:
+    fields = _torque_fields(source, "TemplateObjectDescription", "Struct")
+    if sorted(fields) != [("cooked_strings", "FixedArray"), ("raw_strings", "FixedArray")]:
+        raise ValueError("unsupported template object layout")
+    return {name: slot for slot, (name, _) in enumerate(fields, 1)}
+
+
+def parse_number_layout(heap: str, primitive: str, arrays: str, number: str,
+                        bigint: str, globals_source: str) -> dict[str, object]:
+    heap_fields = _torque_fields(heap, "HeapObject", "StrongTagged")
+    primitive_fields = _torque_fields(primitive, "PrimitiveHeapObject", "HeapObject")
+    array_fields = _torque_fields(arrays, "FixedArrayBase", "HeapObject")
+    double_fields = _torque_fields(arrays, "FixedDoubleArray", "FixedArrayBase")
+    number_fields = _torque_fields(number, "HeapNumber", "PrimitiveHeapObject")
     if (heap_fields != [("map", "Map")] or primitive_fields
         or array_fields != [("length", "Smi")] or number_fields != [("value", "float64")]
         or len(double_fields) != 1 or double_fields[0][1] not in {"float64_or_hole", "float64_or_undefined_or_hole"}):
         raise ValueError("unsupported numeric object layout")
+    sign = re.search(r"SignBits\s*=\s*base::BitField<bool,\s*(\d+),\s*1>", bigint)
+    length = re.search(r"kLengthFieldBits\s*=\s*(\d+)", bigint)
+    legacy = "V(kBitfieldOffset, kInt32Size)" in bigint and "POINTER_SIZE_PADDING(kOptionalPaddingOffset)" in bigint
+    inline = "std::atomic_uint32_t bitfield_;" in bigint and "char padding_[4];" in bigint
+    if (not sign or not length or not (legacy or inline) or "using digit_t = uintptr_t;" not in bigint
+            or not re.search(r"LengthBits\s*=\s*SignBits::Next<\w+,\s*kLengthFieldBits>", bigint)):
+        raise ValueError("unsupported BigInt layout")
+    primitive_slots = len(heap_fields) + len(primitive_fields)
     # Extract the architecture-dependent sentinel definitions, not their numeric values.
     first = globals_source.index("constexpr uint32_t kHoleNanUpper32")
     start = globals_source.rfind("#if", 0, first)
@@ -720,7 +797,12 @@ def parse_number_layout(heap: str, primitive: str, arrays: str, number: str, glo
         return f"0x{(words[name + 'Upper32'] << 32) | words[name + 'Lower32']:016x}"
 
     return {
-        "heap_number_value_slot": len(heap_fields) + len(primitive_fields),
+        "heap_number_value_slot": primitive_slots,
+        "bigint_bitfield_slot": primitive_slots,
+        "bigint_digits_slot": primitive_slots + 1,
+        "bigint_sign_mask": 1 << int(sign[1]),
+        "bigint_length_shift": int(sign[1]) + 1,
+        "bigint_length_mask": (1 << int(length[1])) - 1,
         "fixed_double_length_slot": len(heap_fields),
         "fixed_double_data_slot": len(heap_fields) + len(array_fields),
         "hole_nan_bits": bits("kHoleNan"),
@@ -782,7 +864,11 @@ def build_profile(repo: Path, version: str) -> dict[str, object]:
             git_show(repo, version, "src/objects/primitive-heap-object.tq"),
             git_show(repo, version, "src/objects/fixed-array.tq"),
             git_show(repo, version, "src/objects/heap-number.tq"),
+            git_show(repo, version, "src/objects/bigint.h"),
             globals_source,
+        ),
+        "template_object_layout": parse_template_object_layout(
+            git_show(repo, version, "src/objects/template-objects.tq")
         ),
         "bytecode_array_layout": parse_bytecode_array_layout(bytecode_array_source),
         "handler_table_layout": parse_handler_table_layout(
@@ -800,10 +886,15 @@ def build_profile(repo: Path, version: str) -> dict[str, object]:
             git_show(repo, version, "src/objects/struct.tq"),
             git_show(repo, version, "src/objects/property-details.h"),
         ),
+        "dictionary_layout": parse_dictionary_layout(
+            git_show(repo, version, "src/objects/hash-table.h"),
+            git_show(repo, version, "src/objects/dictionary.h"),
+        ),
         "scope_info_layout": parse_scope_info_layout(
             scope_info_source, globals_source, contexts_source, function_kind_source
         ),
         "runtime_default_variant": default_runtime_variant,
+        "native_context_calls": parse_native_context_calls(contexts_source),
         "runtime_variants": {
             "legacy": legacy_runtime_names,
             "leaptiering": leaptiering_runtime_names,
@@ -819,24 +910,75 @@ def build_profile(repo: Path, version: str) -> dict[str, object]:
     }
 
 
+def generate_legacy_layout(node: Path, output_dir: Path) -> None:
+    from .disassembler import parse_disassembly_bytes
+    from .legacy_snapshot import LegacyReadOnlyParser
+    from .profiles import load_profiles
+    from .snapshot import ReadOnlySnapshot
+    from .structured import disassembly_to_dict
+
+    runtime = json.loads(subprocess.check_output([
+        node, "-p", "JSON.stringify([process.versions.node, process.versions.v8, process.arch, "
+        "process.config.variables.v8_enable_pointer_compression])",
+    ]))
+    node_version, version, arch, compressed = runtime
+    profile = load_profiles().by_version(version)
+    if profile.has_ro_snapshot_checksum or not profile.root_layout_version or arch != "x64":
+        raise ValueError("expected an x64 legacy Node release with a generated root layout")
+    size = 4 if int(compressed) else 8
+    with node.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+        _, magic, _, payload = ReadOnlySnapshot.read_section(binary, profile)
+    strings = LegacyReadOnlyParser(payload, profile, size).strings()
+
+    # Ask this exact engine for offsets. A single page origin must explain
+    # every emitted ReadOnlyHeapRef, not just a handful of familiar strings.
+    probe = subprocess.run(
+        [node, "--no-lazy", "-e",
+         "const src = require('fs').readFileSync(0, 'utf8');"
+         "process.stdout.write(new (require('vm').Script)(src).createCachedData());"],
+        input=json.dumps(list(strings.values())).encode(), capture_output=True, check=True,
+    )
+    parsed = parse_disassembly_bytes(probe.stdout, version)
+    if parsed.tagged_size != size or parsed.header.magic != magic:
+        raise ValueError("probe cache does not match the supplied Node snapshot")
+    objects = disassembly_to_dict(parsed)["objects"]
+    array, = (obj for obj in objects.values() if obj["type"] == "ArrayBoilerplateDescription")
+    elements = objects[array["constant_elements"]["address"]]["elements"]
+    origins = [item["values"][1] - offset for offset, item in zip(strings, elements, strict=True)
+               if item.get("reference_kind") == "read_only" and item["values"][0] == 0]
+    if len(origins) < 2 or len(set(origins)) != 1 or origins[0] < 0:
+        raise ValueError("legacy snapshot has no unique verified read-only page origin")
+    layout = {
+        "node_version": node_version, "v8_version": version, "arch": arch, "tagged_size": size,
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "area_start_offset": origins[0], "verified_references": len(origins),
+    }
+    directory = output_dir / "legacy_snapshots"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{version}.json").write_text(json.dumps(layout, indent=2, sort_keys=True) + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--v8-repo", type=Path)
     sources.add_argument("--v8-source", type=Path, help="V8 source tree for a root layout variant")
+    sources.add_argument("--legacy-node", type=Path, help="trusted Node executable for legacy snapshot calibration")
     parser.add_argument("--root-layout-version", help="Exact embedder V8 version, including suffix")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    if args.legacy_node:
+        generate_legacy_layout(args.legacy_node.resolve(), args.output_dir)
+        return 0
     if args.root_layout_version:
         base_version = args.root_layout_version.split("-", 1)[0]
         if args.root_layout_version not in ROOT_LAYOUT_SOURCES or base_version not in VERSIONS:
             parser.error("register the exact runtime in ROOT_LAYOUT_SOURCES before generating its root layout")
         source = ROOT_LAYOUT_SOURCES[args.root_layout_version]
-        paths = (
-            "src/init/heap-symbols.h", "src/builtins/accessors.h",
-            "src/roots/roots.h", "src/roots/static-roots.h",
-        )
+        paths = ["src/init/heap-symbols.h", "src/builtins/accessors.h", "src/roots/roots.h"]
+        if source.get("static_roots", True):
+            paths.append("src/roots/static-roots.h")
         if args.v8_source is not None:
             contents = [(args.v8_source / path).read_bytes() for path in paths]
         else:

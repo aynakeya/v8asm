@@ -55,7 +55,8 @@ JavaScript 辅助运行时，便于尝试执行伪代码，但不保证输出等
 - 严格与非严格 `delete`，包括计算键、Symbol、不可配置属性和 Proxy trap。
 - 块/循环/catch 环境的独立生命周期，以及默认参数函数的 body context；
 - 纯 finally、嵌套异常、循环 completion 和 IteratorClose 的 break/throw 路径；
-- 基类构造器、方法、访问器、类自身引用和属性描述符。
+- 具名基类、派生构造器、访问器、计算方法、字段初始化和私有字段归属；
+- 同步迭代、异步等待、生成器恢复及提前关闭、带标签模板的调用点身份。
 - catch 解构的内部绑定名、方法与捕获变量同名、字符串 switch 的分支与 fallthrough。
 
 这些测试使用 Node `vm` 和 `--runtime` 辅助函数，只证明覆盖到的语言子集。新增 rewrite
@@ -75,6 +76,9 @@ spread；不使用 `Number()` 接受 BigInt，也不把 iterable 原样返回。
 也不意味着 ACCU 不再使用。外层带 else 时不能直接把双层 if 合并成 &&。
 内层循环的跳转若落在外层更新段，恢复器会检查该基本块的回边。直接回到外层循环头时，
 输出先执行更新，再执行带标签的 `continue`。更新段本身还有分支时，使用显式基本块跳转。
+普通计数循环只有在相邻初始化、条件和尾部自增/自减都指向同一寄存器，且没有跳过
+尾部更新的 `continue` 时才改写为 `for`。删除更新前的旧值副本要检查分支、回边和
+调用参数范围；遇到异常处理区或状态分派时保留。后置更新保留数值转换后的旧值。
 当函数或异常处理片段以连续条件跳转开头，且所有目标块都以返回或抛出结束时，恢复器
 按目标偏移输出一串提前退出的 `if`。一般分支沿用原比较指令和跳转目标，保留命中
 分支返回的 `null`、`undefined` 以及各分支的求值时机。
@@ -125,7 +129,8 @@ undefined 默认值恢复保留初次属性读取与中间保存语句的先后�
 - `common.py`：共享标识符识别和局部存活检查；分支、未恢复的 jump/switch 是传播边界；
 - `destructuring.py`：完整匹配 null 检查、逐项读取和 rest 排除列表；
 - `literals.py`：在单个父函数内恢复对象、getter/setter 和计算属性方法；
-- `classes.py`：消费 ClassBoilerplate 和 SFI，恢复已确认的基类定义；
+- `classes.py`：根据 ClassBoilerplate、SFI 和构造调用恢复类与继承关系；
+- `forof.py`：识别同步迭代和关闭协议；`generators.py`：恢复挂起、继续和异步完成；
 - `file.py`：文件级名称整理，不负责跨函数拼接对象方法。
 
 `context_flow.py` 按指令位置追踪 context 身份；`control_flow.py` 为尚不能可靠结构化的
@@ -135,7 +140,7 @@ undefined 默认值恢复保留初次属性读取与中间保存语句的先后�
 `logical.py` 把 if 两条路径的 ACCU 活跃性检查与条件改写分开；保留既有匹配范围和
 规则执行顺序，不因代码整理扩大折叠条件。
 源码恢复后仍残留未消费跳转时，也采用完整函数的 dispatch，而不是把跳转仅留为注释。
-未支持的派生类、generator/async 等仍可能输出不可执行代码，详见
+未识别的构造或挂起协议仍可能输出不可执行代码，详见
 [完整应用 fixture 实测](application-fixture.md)，不能将这个 fallback 理解为任意 JS 都可执行。
 
 `core.py` 只编排对象读取、单函数恢复和函数树输出。恢复嵌套方法时传入该父函数实际的
@@ -273,6 +278,9 @@ ScopeInfo layout 解析已知 context local。
 Create/Push/PopContext、普通跳转、switch 和异常边。子函数从实际 CreateClosure
 位置继承环境，不再把函数内多个 scope 排成一条假定的固定链。
 同时记录 slot 的定义函数、bytecode offset 和捕获来源，并在函数头输出 `Captures`。
+只有 ScopeInfo 中明确记录的形参编号才能把 slot 绑定到函数参数。把 setter 的参数
+写入外层变量不能反推两者同名。闭包捕获的 `this`、`arguments` 与寄存器同名的变量
+另行命名，避免被子函数的局部绑定遮蔽。
 
 仍无法保证恢复源码中的原始变量名：
 
@@ -325,8 +333,13 @@ block/catch/class 环境需要独立生命周期时输出显式 scope 对象；�
 
 ## 异常控制流
 
-handler table 是恢复异常语义的唯一入口，不能把 handler 区段当普通线性代码。当前实现
-支持普通 `try/catch`，以及满足完整证据链的 catch + finally completion：
+异常表是恢复异常语义的入口。互不重叠的普通 `try/catch` 独立检查保护区、异常入口、
+正常跳转和出口；确认没有跳入内部或跳出到其他位置后，按一条语句还原到原有条件或
+循环中。支持无绑定的 `catch {}`。有绑定时按保存的上下文寄存器配对进出操作，不能把
+嵌套闭包的退出当成整个 catch 的结束。即使 try 直接返回或抛出，仍要保留 catch 后的
+公共语句。无法确认的跳转保留显式派发。
+
+同时存在 catch 和 finally 时需要满足以下证据：
 
 - 外层 handler 覆盖内层 catch 区域；
 - exception、completion token、pending message 和 result register 能对应；
@@ -340,7 +353,15 @@ handler table 是恢复异常语义的唯一入口，不能把 handler 区段当
 循环、嵌套 handler 等尚不能完整结构化的情况，使用 `dispatch: while` 和 `switch`
 保留实际跳转；每个保护区段按 handler table 将异常路由到最内层 handler，保留原始
 completion token 的派发逻辑。输出会更长，但不会把跳转替换成没有执行效果的注释。
-因此部分过去看起来像原生 `for-of` 的输出，现在可能显示显式控制流。
+完整匹配 `ForInEnumerate`、遍历寄存器和更新边时可恢复 `for...in`。同步 `for...of`
+还要核实两个异常处理区、迭代器关闭方法和抛错优先级。通过多层 finally 传递的
+return、未匹配的关闭路径仍保留显式控制流。严格比较同一值、分支均为终止语句的
+常量分派可恢复为 `switch`，包括默认参数初始化之后的分派和相邻共用分支。
+
+`TestUndetectable` 恢复为 `value == null`，`TestNull` 恢复为 `value === null`。
+短路条件在展开分支前按基本块合并。仅当右侧没有其他入口，且短路跳转和右侧同一
+真假结果的出口相同，才共用后续分支体。例如 `(a || b) && (c || d)` 的右半段只输出
+一次。右侧的调用和赋值仍受条件控制，只有单值分支才合并为表达式。
 
 异常表的 offset/prediction 位布局从精确 tag 的 `handler-table.h` 生成，不能统一
 使用 `encoded >> 4`；当前支持的 10.2 至 12.4 profiles 使用 3 位偏移，12.9 及之后
@@ -350,13 +371,32 @@ completion token 的派发逻辑。输出会更长，但不会把跳转替换成
 
 结构化输入中的 ClassBoilerplate 记录 DefineClass 参数索引及真实成员键。恢复器只在
 构造器、各成员函数及其类型完整对应时生成原生 class 表达式，不从函数名后缀推断。
-当前支持 descriptor template 中的具名基类、默认/显式构造器、实例/静态方法和访问器。
+支持普通 descriptor 和字典模板、字符串或数字键，以及已求值的计算键。
 原生 class 保留严格模式 this、不可直接调用的构造器、不可构造的方法及成员描述符。
 类自身引用和外层捕获仍通过已确认的作用域绑定保持身份。
 
-继承/super、计算键、数字键、字段、私有成员、匿名或 dictionary template 等暂不视为
-已支持。证据不足时保留 DefineClass 低层调用，不能把这个调用当作可执行恢复成功。
+派生构造器使用独立的接收对象记录初始化状态，保留重复调用和未初始化检查。
+调用父构造器时用 `Reflect.construct` 传递 `new.target`，读取父类属性时保留原 receiver。
+根据字节码头和函数类型初始化 `new.target` 所在寄存器，不能拿生成器的入口做同样处理。
+非末尾展开（如 `super(...values, 5)`）按 V8 物化实参数组的顺序处理，区分
+`Reflect.apply` 的接收对象与 `Reflect.construct` 的构造目标。
+类的实例初始化器按构造器单独保存。可确认的私有字段用每个字段独立的 WeakMap 保存，
+检查读取、写入和 `#field in obj` 的归属，不把私有字段暴露为自有属性。
+
+匿名类、私有方法、自动访问器及参数不能完整对应的模板不在保证范围内。
+证据不足时保留 DefineClass 低层调用，不能把这个调用当作可执行恢复成功。
 文本反汇编没有这组完整 metadata，class 恢复应使用 JSON 输入。
+
+## 异步函数和生成器
+
+`SwitchOnGeneratorState` 的恢复入口继承配对的 `SuspendGenerator` 保存的环境。
+普通异步函数识别编译器生成的默认参数及主体拒绝处理段，保留用户的异常处理段。
+恢复 `await` 前核对状态表、结果寄存器和拒绝重抛路径；挂起前保存的操作数不能后移。
+对象与类的方法按函数类型保留 `async`、`*` 或 `async *`，不通过名称猜测类型。
+
+简单同步生成器的 `yield`、`yield*` 可还原为原生语法。带异常处理和异步生成器
+使用显式状态派发，按 `next`、`return`、`throw` 恢复，在调用之间保留寄存器和程序位置。
+复杂输出需要 `--runtime`。现有样例验证结果和事件顺序，不覆盖任意微任务交错。
 
 ## 控制流与安全边界
 

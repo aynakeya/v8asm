@@ -20,6 +20,7 @@ class BytecodeArrayLayout:
     handler_table_slot_delta: int
     source_position_table_slot_delta: int
     frame_size_slot_delta: int
+    incoming_register_offset_from_frame: int
     parameter_encoding: str
 
 
@@ -65,6 +66,8 @@ class ScopeInfoLayout:
     local_initialization_shift: int
     local_initialization_mask: int
     needs_initialization_value: int
+    local_parameter_shift: int
+    local_parameter_mask: int
 
 
 @dataclass(frozen=True)
@@ -77,16 +80,19 @@ class Profile:
     serializer_tags: dict[str, int]
     literal_flags: dict[str, int]
     number_layout: dict[str, object]
+    template_object_layout: dict[str, int]
     bytecode_array_layout: BytecodeArrayLayout
     handler_table_layout: dict[str, int]
     shared_function_info_layout: SharedFunctionInfoLayout
     object_boilerplate_layout: ObjectBoilerplateLayout
     class_boilerplate_layout: dict[str, object]
+    dictionary_layout: dict[str, object]
     scope_info_layout: ScopeInfoLayout
     runtime_default_variant: str
     runtime_variants: dict[str, tuple[str, ...]]
     runtime_variant_by_flags_hash: dict[int, str]
     intrinsic_names: tuple[str, ...]
+    native_context_calls: dict[int, str]
     root_names: tuple[str, ...]
     root_strings: dict[int, str]
     read_only_strings: dict[int, str]
@@ -94,6 +100,7 @@ class Profile:
     static_root_area_start: int | None
     opcodes: tuple[Opcode, ...]
     root_layout_version: str | None = None
+    legacy_snapshot: dict[str, object] | None = None
 
     @property
     def opcode_by_value(self) -> dict[int, Opcode]:
@@ -154,6 +161,7 @@ def load_profiles() -> ProfileSet:
             serializer_tags=item["serializer_tags"],
             literal_flags=item["literal_flags"],
             number_layout=item["number_layout"],
+            template_object_layout=item["template_object_layout"],
             bytecode_array_layout=BytecodeArrayLayout(**item["bytecode_array_layout"]),
             handler_table_layout=item["handler_table_layout"],
             shared_function_info_layout=SharedFunctionInfoLayout(
@@ -168,6 +176,7 @@ def load_profiles() -> ProfileSet:
                 **item["object_boilerplate_layout"]
             ),
             class_boilerplate_layout=item["class_boilerplate_layout"],
+            dictionary_layout=item["dictionary_layout"],
             scope_info_layout=ScopeInfoLayout(
                 **{
                     **item["scope_info_layout"],
@@ -194,6 +203,7 @@ def load_profiles() -> ProfileSet:
                 for value, name in item["runtime_variant_by_flags_hash"].items()
             },
             intrinsic_names=tuple(item["intrinsic_names"]),
+            native_context_calls={int(index): name for index, name in item["native_context_calls"].items()},
             root_names=tuple(item["root_names"]),
             root_strings={int(index): value for index, value in item["root_strings"].items()},
             read_only_strings={
@@ -221,9 +231,11 @@ def load_profiles() -> ProfileSet:
     for path in sorted((directory / "root_layouts").glob("*.json")):
         layout = json.loads(path.read_text())
         base = next(profile for profile in profiles if profile.version == layout["base_version"])
+        legacy = directory / "legacy_snapshots" / path.name
         root_layouts[layout["version"]] = replace(
             base,
             root_layout_version=layout["version"],
+            legacy_snapshot=json.loads(legacy.read_text()) if legacy.exists() else None,
             root_names=tuple(layout["root_names"]),
             root_strings={int(key): value for key, value in layout["root_strings"].items()},
             read_only_strings={int(key): value for key, value in layout["read_only_strings"].items()},

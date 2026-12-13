@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Tuple
 
-from .common import _extract_indent
+from .common import _extract_indent, is_live_after
 
 
 def _format_string_part(expr: str, stringify: bool) -> str:
@@ -59,7 +59,8 @@ def _compact_string_concat_chains(lines: List[str]) -> List[str]:
                 m_base = re.match(r"^(r\d+) = ACCU$", lines[cursor].strip())
                 if m_base:
                     reg = m_base.group(1)
-                    if _has_following_concat_append(lines, cursor + 1, reg):
+                    if (_has_following_concat_append(lines, cursor + 1, reg)
+                            and not is_live_after(lines, cursor + 1, "ACCU")):
                         indent = _extract_indent(lines[cursor])
                         out.append(f"{indent}{reg} = {formatted}")
                         i = cursor + 1
@@ -71,6 +72,8 @@ def _compact_string_concat_chains(lines: List[str]) -> List[str]:
                     reg = m_append.group(1)
                     indent = _extract_indent(lines[cursor + 1])
                     out.append(f"{indent}{reg} = ({reg} + {formatted})")
+                    if is_live_after(lines, cursor + 2, "ACCU"):
+                        out.append(f"{indent}ACCU = {reg}")
                     i = cursor + 2
                     continue
                 if m_append and lines[cursor + 1].strip() == "return ACCU":

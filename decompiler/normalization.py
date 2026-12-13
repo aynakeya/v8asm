@@ -64,6 +64,54 @@ def _star_register(instruction: Instruction) -> Optional[str]:
     return None
 
 
+def _remove_unused_update_copies(instructions: List[Instruction]) -> List[Instruction]:
+    # Ignition may save the previous value before replacing a register. Check
+    # both successors and loop backedges, not just the next linear assignment.
+    candidates = [
+        i for i, (move, store) in enumerate(zip(instructions, instructions[1:]))
+        if move.mnemonic == "Mov" and move.args[0] == _star_register(store)
+        and re.fullmatch(r"r\d+", move.args[1])
+    ]
+    if not candidates or any(item.mnemonic.startswith("SwitchOn") for item in instructions):
+        return instructions
+    offsets = {item.offset: index for index, item in enumerate(instructions)}
+    targets = {parse_jump_target(item) for item in instructions}
+
+    def has_read(start: int, register: str) -> bool:
+        pending = [start]
+        seen = set()
+        while pending:
+            index = pending.pop()
+            if index in seen or index == len(instructions):
+                continue
+            seen.add(index)
+            item = instructions[index]
+            if _star_register(item) == register:
+                continue
+            if item.mnemonic == "Mov" and item.args[1] == register and item.args[0] != register:
+                continue
+            if register in item.args or item.mnemonic == f"Ldar{register[1:]}":
+                return True
+            for arg in item.args:
+                span = re.fullmatch(r"r(\d+)-r(\d+)", arg)
+                if span and int(span[1]) <= int(register[1:]) <= int(span[2]):
+                    return True
+            if item.mnemonic.startswith("Jump"):
+                target = parse_jump_target(item)
+                if target not in offsets:
+                    return True
+                pending.append(offsets[target])
+                if not item.mnemonic.startswith("JumpIf"):
+                    continue
+            if item.mnemonic not in {"Return", "Throw", "ReThrow", "Abort"}:
+                pending.append(index + 1)
+        return False
+
+    unused = {i for i in candidates if instructions[i].offset not in targets
+              and not has_read(i + 1, instructions[i].args[1])}
+    return [item for i, item in enumerate(instructions) if i not in unused]
+
+
 def find_default_parameter_initializers(
     instructions: Sequence[Instruction], literal_loader: LiteralLoader
 ) -> List[DefaultParameterInitializer]:
@@ -380,12 +428,19 @@ def _simple_context_initializer(
 ) -> Optional[str]:
     if instruction.mnemonic == "Ldar" and instruction.args:
         parameter = instruction.args[0].strip()
+        if parameter == "<this>":
+            owner = context.get_function_for_bytecode(bytecode)
+            if owner and owner.func_kind in {"DerivedConstructor", "DefaultDerivedConstructor"}:
+                return "HOLE"
+            return "this"
         if parameter.startswith("a") and parameter[1:].isdigit():
             return context.parameter_name(bytecode, int(parameter[1:]))
         return None
     literals = {
         "CreateEmptyArrayLiteral": "[]",
         "CreateEmptyObjectLiteral": "{}",
+        "CreateMappedArguments": "arguments",
+        "CreateUnmappedArguments": "create_unmapped_arguments(...arguments)",
     }
     if instruction.mnemonic in literals:
         return literals[instruction.mnemonic]
@@ -420,93 +475,54 @@ def _remove_function_context_prologue(
         return list(instructions), ()
 
     removed = {create_index, create_index + 1}
-    hole_slots: set[int] = set()
+    names = {slot: context.scope_slot_name(scope, slot) for slot in expected_slots}
+    # Parameters, lexical holes and closure stores may be interleaved. Only
+    # hoist consecutive initializers; later writes stay at their original offset.
+    bound: set[int] = set()
+    initializers: dict[int, str] = {}
     index = create_index + 2
     while index + 1 < len(instructions):
-        hole, store = instructions[index : index + 2]
-        if hole.mnemonic == "CreateClosure" and _star_register(store) is not None:
+        load, store = instructions[index:index + 2]
+        if load.mnemonic == "CreateClosure" and _star_register(store) is not None:
             index += 2
             continue
-        if (
-            hole.mnemonic != "LdaTheHole"
-            or store.mnemonic != "StaCurrentContextSlot"
-            or not store.args
-        ):
+        if store.mnemonic != "StaCurrentContextSlot" or not store.args:
             break
         slot = _index(store.args[0])
-        if slot is None or slot not in expected_slots:
+        if slot not in names or slot in bound:
             break
-        hole_slots.add(slot)
+        if slot in initializers and initializers[slot] != "HOLE":
+            break
+
+        if load.mnemonic == "LdaTheHole":
+            initializers[slot] = "HOLE"
+        elif load.mnemonic == "CreateClosure" and slot not in initializers:
+            function = context.constant_object_for_instruction(bytecode, load)
+            if not isinstance(function, V8SharedFunctionInfo) or context.get_function_name(function) != names[slot]:
+                break
+            bound.add(slot)
+        else:
+            value = _simple_context_initializer(context, bytecode, load)
+            if value is None:
+                break
+            if _parameter_index(load) is not None and names[slot] == value and slot not in initializers:
+                bound.add(slot)
+            else:
+                initializers[slot] = value
         removed.update((index, index + 1))
         index += 2
 
-    direct_parameter_slots: set[int] = set()
-    function_slots: set[int] = set()
-    initializers: dict[int, str] = {}
-    scan = index
-    while scan < len(instructions):
-        if (
-            scan + 1 < len(instructions)
-            and instructions[scan].mnemonic == "CreateClosure"
-            and _star_register(instructions[scan + 1]) is not None
-        ):
-            scan += 2
-            continue
-        if scan + 1 >= len(instructions):
-            break
-        load, store = instructions[scan : scan + 2]
-        if (
-            store.mnemonic != "StaCurrentContextSlot"
-            or not store.args
-            or (slot := _index(store.args[0])) not in expected_slots
-        ):
-            break
-        if load.mnemonic == "CreateClosure" and slot not in hole_slots:
-            function = context.constant_object_for_instruction(bytecode, load)
-            if (
-                not isinstance(function, V8SharedFunctionInfo)
-                or context.get_function_name(function) != context.scope_slot_name(scope, slot)
-            ):
-                break
-            function_slots.add(slot)
-            removed.update((scan, scan + 1))
-            scan += 2
-            continue
-        initializer = _simple_context_initializer(context, bytecode, load)
-        if initializer is None:
-            break
-        if slot in hole_slots:
-            initializers[slot] = initializer
-        elif (
-            load.mnemonic == "Ldar"
-            and load.args
-            and load.args[0].strip().startswith("a")
-        ):
-            direct_parameter_slots.add(slot)
-        else:
-            break
-        removed.update((scan, scan + 1))
-        scan += 2
-
-    if expected_slots != hole_slots | direct_parameter_slots | function_slots:
-        return list(instructions), ()
-
+    # Captured vars can have their first write inside a closure. Parameters
+    # and nested declarations already provide their own per-call bindings.
+    declared = {context.parameter_name(bytecode, index)
+                for index in range((bytecode.parameter_count or 0) - 1)}
+    declared.update(context.get_function_name(function) for child in context.child_functions(bytecode)
+                    if (function := context.get_function_for_bytecode(child)) is not None)
     declarations = tuple(
-        LexicalDeclaration(
-            context.scope_slot_name(scope, slot)
-            or f"context_{scope.address:012x}_{slot}",
-            initializers.get(slot, "HOLE"),
-        )
-        for slot in sorted(hole_slots)
+        LexicalDeclaration(names[slot], initializers.get(slot))
+        for slot in sorted(expected_slots - bound) if names[slot] not in declared
     )
-    return (
-        [
-            instruction
-            for instruction_index, instruction in enumerate(instructions)
-            if instruction_index not in removed
-        ],
-        declarations,
-    )
+    return [item for i, item in enumerate(instructions) if i not in removed], declarations
 
 
 def prologue_initialized_names(
@@ -562,6 +578,8 @@ def normalize_source_instructions(
     normalized = _remove_redundant_hole_checks(
         context, bytecode, without_context
     )
+    if not bytecode.handler_entries:
+        normalized = _remove_unused_update_copies(normalized)
     return NormalizedInstructions(
         _recover_global_typeof(context, bytecode, normalized),
         function_declarations + declarations,

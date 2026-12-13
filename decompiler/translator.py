@@ -4,7 +4,10 @@ import json
 import re
 from typing import Dict, List, Optional, Tuple
 
-from .objects import V8Address, V8HeapNumber, V8ObjectBoilerplateDescription, V8SharedFunctionInfo
+from .objects import (
+    V8Address, V8BigInt, V8HeapNumber, V8ObjectBoilerplateDescription,
+    V8SharedFunctionInfo, V8TemplateObjectDescription,
+)
 from .objects.bytecode import V8BytecodeArray
 
 from .context import ConstantPoolEntry, DecompilerContext
@@ -74,6 +77,10 @@ class InstructionTranslator:
         self.context = context
         self.bytecode = bytecode
         self.overrides: Dict[int, str] = {}
+        owner = context.get_function_for_bytecode(bytecode)
+        self.derived = owner is not None and owner.func_kind in {"DerivedConstructor", "DefaultDerivedConstructor"}
+        constructor = self.derived or (owner and owner.func_kind in {"BaseConstructor", "DefaultBaseConstructor"})
+        self.closure = context.get_function_name(owner) if constructor else "closure"
         self.constants: Dict[int, ConstantPoolEntry] = {
             entry.index: entry for entry in context.constant_pool_entries(bytecode)
         }
@@ -102,9 +109,8 @@ class InstructionTranslator:
 
     def branch_condition(self, instr: Instruction) -> Optional[Tuple[str, bool]]:
         if instr.mnemonic in {"JumpIfForInDone", "JumpIfForInDoneConstant"}:
-            index = self._reg_name(instr.args[1]) if len(instr.args) > 1 else "index"
-            cache = self._reg_name(instr.args[2]) if len(instr.args) > 2 else "cache"
-            return (f"ForInDone({index}, {cache})", True)
+            index, iterator = instr.args[1:3]
+            return (f"({index} = {iterator}.next()).done", True)
         return CONDITION_MAP.get(instr.mnemonic)
 
     def branch_expression(self, instr: Instruction, *, taken: bool) -> Optional[str]:
@@ -118,7 +124,7 @@ class InstructionTranslator:
         entry = self.constants.get(idx)
         if entry:
             target = self.context.get_object(entry.raw.address) if isinstance(entry.raw, V8Address) else None
-            if isinstance(entry.raw, float) or (isinstance(target, V8HeapNumber) and target.value is not None):
+            if isinstance(entry.raw, float) or (isinstance(target, (V8HeapNumber, V8BigInt)) and target.value is not None):
                 return entry.display
             return self._display_to_expr(entry.display)
         return f"Const[{idx}]"
@@ -131,6 +137,10 @@ class InstructionTranslator:
 
     def _reg_name(self, token: str) -> str:
         token = token.strip()
+        if self.derived and token == "<this>":
+            return "__v8_receiver"
+        if token == "<closure>":
+            return self.closure
         if token.startswith("<") and token.endswith(">"):
             inner = token.strip("<>")
             if not inner:
@@ -175,7 +185,7 @@ class InstructionTranslator:
             return token
         if token[0] in "[{":
             return token
-        if token in {"true", "false", "null", "undefined", "HOLE"}:
+        if token in {"true", "false", "null", "undefined", "HOLE", "Symbol.iterator", "Symbol.asyncIterator"}:
             return token
         if re.fullmatch(r"[-+]?\d+", token):
             return token
@@ -227,6 +237,8 @@ class InstructionTranslator:
 
     def _expand_range(self, token: str) -> List[str]:
         token = token.strip()
+        if token == "<this>-<this>":
+            return [self._reg_name("<this>")]
         match = RANGE_RE.match(token)
         if not match:
             return [self._reg_name(token)]
@@ -270,6 +282,17 @@ class InstructionTranslator:
         if idx is None:
             return f"ACCU = {instr.args[0]}"
         return f"ACCU = {self._const(idx)}"
+
+    def _op_GetTemplateObject(self, instr: Instruction) -> str:
+        entry = self.constants.get(_parse_bracket_number(instr.args[0]))
+        if entry and isinstance(entry.raw, V8Address):
+            obj = self.context.get_object(entry.raw.address)
+            if isinstance(obj, V8TemplateObjectDescription) and obj.raw_strings and obj.cooked_strings:
+                raw = self.context.format_value(obj.raw_strings)
+                cooked = self.context.format_value(obj.cooked_strings)
+                site = f"{self.bytecode.address:x}:{instr.offset}"
+                return f'ACCU = get_template_object("{site}", {raw}, {cooked})'
+        return f"// WARNING: unresolved template object @{instr.offset}"
 
     def _op_CreateArrayLiteral(self, instr: Instruction) -> str:
         if len(instr.args) < 1:
@@ -437,23 +460,38 @@ class InstructionTranslator:
         target = self._format_global_access(instr.args[0])
         return f"{target} = ACCU"
 
+    def _class_fields_symbol(self, token: str) -> bool:
+        entry = self.constants.get(_parse_bracket_number(token))
+        return bool(entry and isinstance(entry.raw, V8Address) and entry.raw.desc == "<class_fields_symbol>")
+
     def _op_GetNamedProperty(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 2)
         if len(args) < 2:
             return "ACCU = <named-property>"
+        if self._class_fields_symbol(args[1]):
+            return f"ACCU = __v8_initializers.get({self._reg_name(args[0])})"
         return f"ACCU = {self._format_property_access(args[0], args[1])}"
+
+    def _op_GetNamedPropertyFromSuper(self, instr: Instruction) -> str:
+        receiver = self._reg_name(instr.args[0])
+        key = self._const_token(instr.args[1])
+        return f"ACCU = Reflect.get(Object.getPrototypeOf(ACCU), {key}, {receiver})"
 
     def _op_GetKeyedProperty(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 2)
         if not args:
             return "ACCU = <keyed-property>"
         receiver = self._reg_name(args[0])
+        if self.context.context_flow.private_key(self.bytecode, instr.offset, "ACCU"):
+            return f"ACCU = ACCU.get({receiver})"
         return f"ACCU = {receiver}[ACCU]"
 
     def _op_SetNamedProperty(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 3)
         if len(args) < 2:
             return "<named-property> = ACCU"
+        if self._class_fields_symbol(args[1]):
+            return f"__v8_initializers.set({self._reg_name(args[0])}, ACCU)"
         return f"{self._format_property_access(args[0], args[1])} = ACCU"
 
     def _op_SetKeyedProperty(self, instr: Instruction) -> str:
@@ -462,6 +500,8 @@ class InstructionTranslator:
             return "<keyed-property> = ACCU"
         receiver = self._reg_name(args[0])
         key = self._reg_name(args[1])
+        if self.context.context_flow.private_key(self.bytecode, instr.offset, args[1]):
+            return f"{key}.set({receiver}, ACCU)"
         return f"{receiver}[{key}] = ACCU"
 
     def _op_DefineNamedOwnProperty(self, instr: Instruction) -> str:
@@ -478,6 +518,8 @@ class InstructionTranslator:
             return "<own-keyed-property> = ACCU"
         receiver = self._reg_name(args[0])
         key = self._reg_name(args[1])
+        if self.context.context_flow.private_key(self.bytecode, instr.offset, args[1]):
+            return f"{key}.initialize({receiver}, ACCU)"
         return f"define_literal_property({receiver}, {key}, ACCU, false, true)"
 
     def _op_DefineKeyedOwnPropertyInLiteral(self, instr: Instruction) -> str:
@@ -524,6 +566,13 @@ class InstructionTranslator:
 
     def _op_InvokeIntrinsic(self, instr: Instruction) -> str:
         return self._op_CallRuntime(instr)
+
+    def _op_CallJSRuntime(self, instr: Instruction) -> str:
+        target = instr.args[0].strip("[]")
+        if target not in {"Reflect.apply", "Reflect.construct"}:
+            return f"// WARNING: unrecognized native context call {target} @{instr.offset}"
+        arguments = self._expand_range(instr.args[1])
+        return f"ACCU = {target}({', '.join(arguments)})"
 
     def _op_CallUndefinedReceiver0(self, instr: Instruction) -> str:
         args = self._drop_feedback(instr.args, 2)
@@ -605,6 +654,32 @@ class InstructionTranslator:
         receiver = call_args[0] if call_args else "undefined"
         arg_text = ", ".join([receiver] + call_args[1:])
         return f"ACCU = __v8_call({callee}, {arg_text})"
+
+    _op_CallAnyReceiver = _op_CallProperty
+
+    def _op_GetSuperConstructor(self, instr: Instruction) -> str:
+        constructor = self._reg_name(instr.args[0])
+        source = self._reg_name(instr.args[1]) if len(instr.args) > 1 else "ACCU"
+        return f"{constructor} = Object.getPrototypeOf({source})"
+
+    def _op_SuperConstruct(self, instr: Instruction) -> str:
+        constructor, kind, *operands = instr.args
+        if kind == "ConstructForwardAllArgs":
+            args = "arguments"
+        elif kind == "CallJSRuntime":
+            args = operands[0]
+        else:
+            values = self._expand_range(operands[0])
+            if kind == "ConstructWithSpread":
+                values = self._format_spread_args(values)
+            args = f"[{', '.join(values)}]"
+        return f"ACCU = Reflect.construct({constructor}, {args}, new.target)"
+
+    def _op_ThrowSuperAlreadyCalledIfNotHole(self, instr: Instruction) -> str:
+        return 'if (ACCU !== HOLE) throw new ReferenceError("Super constructor may only be called once")'
+
+    def _op_ThrowSuperNotCalledIfHole(self, instr: Instruction) -> str:
+        return 'if (ACCU === HOLE) throw new ReferenceError("Must call super constructor before accessing this")'
 
     def _op_CloneObject(self, instr: Instruction) -> str:
         source = self._reg_name(instr.args[0])
@@ -749,6 +824,18 @@ class InstructionTranslator:
 
     def _op_Return(self, instr: Instruction) -> str:
         return "return ACCU"
+
+    def _op_Nop(self, instr: Instruction) -> str:
+        return ""
+
+    def _op_Await(self, instr: Instruction) -> str:
+        return f"ACCU = await {self._reg_name(instr.args[0])}"
+
+    def _op_Yield(self, instr: Instruction) -> str:
+        return f"ACCU = (yield {self._reg_name(instr.args[0])})"
+
+    def _op_YieldStar(self, instr: Instruction) -> str:
+        return f"ACCU = (yield* {self._reg_name(instr.args[0])})"
 
     def _op_Jump(self, instr: Instruction) -> str:
         target = self._find_target(instr)
@@ -958,7 +1045,11 @@ class InstructionTranslator:
         return f"ACCU = ({ref} <= ACCU)"
 
     def _op_TestUndetectable(self, instr: Instruction) -> str:
-        return "ACCU = isUndetectable(ACCU)"
+        # V8 emits this for loose comparisons with either null or undefined.
+        return "ACCU = (ACCU == null)"
+
+    def _op_TestNull(self, instr: Instruction) -> str:
+        return "ACCU = (ACCU === null)"
 
     def _op_TestTypeOf(self, instr: Instruction) -> str:
         literal_id = _parse_number_token(instr.args[0]) if instr.args else None
@@ -976,6 +1067,8 @@ class InstructionTranslator:
 
     def _op_TestIn(self, instr: Instruction) -> str:
         key = self._reg_name(instr.args[0])
+        if self.context.context_flow.private_key(self.bytecode, instr.offset, instr.args[0]):
+            return f"ACCU = {key}.has(ACCU)"
         return f"ACCU = ({key} in ACCU)"
 
     def _op_ToName(self, instr: Instruction) -> str:
@@ -1045,40 +1138,30 @@ class InstructionTranslator:
         return f"ACCU = ForInEnumerate({source})"
 
     def _op_ForInPrepare(self, instr: Instruction) -> str:
-        if not instr.args:
-            return "ForInPrepare(?)"
-        regs = self._expand_range(instr.args[0])
-        slot = instr.args[1] if len(instr.args) > 1 else "[?]"
-        return f"{', '.join(regs)} = ForInPrepare(ACCU, {slot})"
+        # In dispatch output the cache-length and index registers hold the
+        # native iterator and its current result, respectively.
+        _, _, iterator = self._expand_range(instr.args[0])
+        return f"{iterator} = ACCU"
+
+    def _op_ForInContinue(self, instr: Instruction) -> str:
+        index, iterator = instr.args
+        return f"ACCU = !({index} = {iterator}.next()).done"
 
     def _op_ForInNext(self, instr: Instruction) -> str:
-        if len(instr.args) < 3:
-            return "ACCU = ForInNext(?)"
-        receiver = self._reg_name(instr.args[0])
-        index = self._reg_name(instr.args[1])
-        cache = ", ".join(self._expand_range(instr.args[2]))
-        slot = instr.args[3] if len(instr.args) > 3 else "[?]"
-        return f"ACCU = ForInNext({receiver}, {index}, {cache}, {slot})"
+        return f"ACCU = {instr.args[1]}.value"
 
     def _op_GetEnumeratedKeyedProperty(self, instr: Instruction) -> str:
-        if len(instr.args) < 3:
-            return "ACCU = get_enumerated_keyed_property(?)"
-        receiver = self._reg_name(instr.args[0])
-        index = self._reg_name(instr.args[1])
-        cache = self._reg_name(instr.args[2])
-        return f"ACCU = GetEnumeratedKeyedProperty({receiver}, {index}, {cache})"
+        return self._op_GetKeyedProperty(instr)
 
     def _op_ForInStep(self, instr: Instruction) -> str:
-        index = self._reg_name(instr.args[0]) if instr.args else "index"
-        return f"{index} = ForInStep({index})"
+        return f"// ForInStep {instr.args[0]} advances at the loop test"
 
     def _op_JumpIfForInDone(self, instr: Instruction) -> str:
-        index = self._reg_name(instr.args[1]) if len(instr.args) > 1 else "index"
-        cache = self._reg_name(instr.args[2]) if len(instr.args) > 2 else "cache"
+        condition = self.branch_expression(instr, taken=True)
         target = self._find_target(instr)
         if target is None:
-            return f"if (ForInDone({index}, {cache})) goto ?"
-        return f"if (ForInDone({index}, {cache})) goto offset_{target}"
+            return f"if ({condition}) goto ?"
+        return f"if ({condition}) goto offset_{target}"
 
     def _op_JumpIfForInDoneConstant(self, instr: Instruction) -> str:
         return self._op_JumpIfForInDone(instr)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from .cfg import (
@@ -11,7 +13,7 @@ from .cfg import (
     is_unconditional_jump,
 )
 from .instruction import Instruction
-from .statements import IfStatement, LoopStatement, SimpleStatement, Statement
+from .statements import IfStatement, LoopStatement, SimpleStatement, Statement, SwitchStatement
 from .translator import InstructionTranslator
 from .utils import parse_jump_target, strip_trailing_goto
 
@@ -28,30 +30,59 @@ class Structurer:
             block.start: idx for idx, block in enumerate(blocks)
         }
         self.loop_regions = find_loop_regions(blocks)
-        self.active_loops: Set[int] = set()
+        # Loop header -> continue target. For-in advances at ForInStep.
+        self.active_loops: Dict[int, int] = {}
         self.active_if_builds: Set[int] = set()
         self.pending_raw_branch_targets: Set[int] = set()
+        self.short_circuits = self._short_circuit_groups()
+
+    def _short_circuit_groups(self) -> dict[int, tuple[int, list[Statement]]]:
+        """Keep the right side conditional, then branch once on the resulting ACCU."""
+        incoming = Counter(parse_jump_target(block.terminator) for block in self.blocks)
+        starts = []
+        groups = {}
+        for index, right in enumerate(self.blocks):
+            start = index
+            test = self.translator.branch_condition(right.terminator)
+            while test and test[0] == "truthy(ACCU)" and start and not incoming[self.blocks[start].start]:
+                left = self.blocks[start - 1]
+                guard = self.translator.branch_condition(left.terminator)
+                if not guard or guard[0] != test[0]:
+                    break
+                # The skipped operand must lead to the same true/false exit.
+                # Once consumed, its jump no longer enters a later group.
+                target = parse_jump_target(left.terminator)
+                exit_offset = parse_jump_target(right.terminator) if guard[1] == test[1] else right.end
+                if target is None or target != exit_offset:
+                    break
+                incoming[target] -= 1
+                body = groups.pop(start)[1] if start in groups else self._translate(right.instructions[:-1])
+                start = starts[start - 1]
+                prefix = groups[start][1] if start in groups else self._translate(left.instructions[:-1])
+                condition = self.translator.branch_expression(left.terminator, taken=False)
+                prefix.append(IfStatement(condition, body))
+                groups[start] = (index, prefix)
+            starts.append(start)
+        return groups
 
     def build(self) -> List[Statement]:
         if not self.blocks:
             return []
-        decisions = self._terminal_decisions()
-        if decisions is not None:
-            return decisions
         start = self.blocks[0].start
         statements, _ = self._emit_region(start, None)
         return statements
 
-    def _terminal_decisions(self) -> Optional[List[Statement]]:
+    def _terminal_decisions(self, start: int) -> Optional[List[Statement]]:
         """Render a chain of tests whose taken edges each return or throw."""
         decisions = []
-        for block in self.blocks:
+        for index in range(start, len(self.blocks)):
+            block = self.blocks[index]
             term = block.terminator
             if not term or not is_conditional(term.mnemonic):
                 break
             decisions.append((block, parse_jump_target(term)))
-        count = len(decisions)
-        if count < 2 or count >= len(self.blocks):
+        count = start + len(decisions)
+        if len(decisions) < 2 or count >= len(self.blocks):
             return None
         default_jump = self.blocks[count]
         if not is_unconditional_jump(default_jump.terminator.mnemonic):
@@ -65,6 +96,11 @@ class Structurer:
                for block in arms.values()):
             return None
 
+        if len(default_jump.instructions) == 1:
+            switch = self._literal_switch(decisions, arms, default)
+            if switch is not None:
+                return switch
+
         result = []
         for block, target in decisions:
             condition = self.translator.branch_expression(block.terminator, taken=True)
@@ -76,9 +112,58 @@ class Structurer:
         result.extend(self._translate(arms[default].instructions))
         return result
 
+    def _literal_switch(self, decisions, arms, default):
+        # Each taken edge in the original chain carries the comparison result
+        # in ACCU. It is safe to omit that value only when every arm replaces it.
+        for block in arms.values():
+            first = self.translator.translate(block.instructions[0])
+            if not first.startswith("ACCU = ") or "ACCU" in first[7:]:
+                return None
+        subject = None
+        cases = []
+        for index, (block, target) in enumerate(decisions):
+            instructions = block.instructions
+            if block.terminator.mnemonic.removesuffix("Constant") != "JumpIfTrue":
+                return None
+            end = len(instructions) - 1
+            alias = None
+            if index == 0 and end and instructions[end - 1].mnemonic == "Mov":
+                end -= 1
+                alias = instructions[end]
+            if end < 2 or (index and end != 2):
+                return None
+            load, test = instructions[end - 2:end]
+            if test.mnemonic != "TestEqualStrict" or load.mnemonic not in {
+                "LdaConstant", "LdaSmi", "LdaZero", "LdaTrue", "LdaFalse", "LdaNull", "LdaUndefined",
+            }:
+                return None
+            if not index:
+                subject = test.args[0]
+                prefix = self._translate(instructions[:end - 2])
+                if alias:
+                    if alias.args[0] != subject:
+                        return None
+                    prefix.extend(self._translate([alias]))
+                    subject = alias.args[1]
+            elif test.args[0] != subject:
+                return None
+            value = self.translator.translate(load).removeprefix("ACCU = ")
+            following = decisions[index + 1][1] if index + 1 < len(decisions) else default
+            cases.append((value, [] if following == target else self._translate(arms[target].instructions)))
+        cases.append((None, self._translate(arms[default].instructions)))
+        return [*prefix, SwitchStatement(self.translator._reg_name(subject), cases)]
+
     def _translate(self, instructions: List[Instruction]) -> List[Statement]:
         return [SimpleStatement(text) for item in instructions
                 if (text := self.translator.translate(item))]
+
+    def loop_body(self, header: int, first: int, stop: int, advance: int) -> List[Statement]:
+        self.active_loops[header] = advance
+        body, _ = self._emit_region(first, stop)
+        del self.active_loops[header]
+        if body and isinstance(body[-1], SimpleStatement) and body[-1].text == f"continue loop_{header}":
+            body.pop()
+        return body
 
     def _emit_region(
         self, start_offset: int, stop_offset: Optional[int]
@@ -93,6 +178,10 @@ class Structurer:
             block = self.blocks[idx]
             if stop_offset is not None and block.start >= stop_offset:
                 break
+            if stop_offset is None and is_conditional(block.terminator.mnemonic):
+                decisions = self._terminal_decisions(idx)
+                if decisions is not None:
+                    return [*statements, *decisions], len(self.blocks)
             produced, idx = self._emit_block(idx)
             if idx in seen_indices:
                 idx += 1
@@ -106,27 +195,25 @@ class Structurer:
 
         loop_region = self.loop_regions.get(block.start)
         if loop_region and block.start not in self.active_loops:
-            self.active_loops.add(block.start)
-            body, _ = self._emit_region(loop_region.start, loop_region.end)
-            self.active_loops.remove(block.start)
-            if (
-                body and isinstance(body[-1], SimpleStatement)
-                and body[-1].text == f"continue loop_{block.start}"
-            ):
-                body.pop()
-            loop_stmt = LoopStatement(condition="true", body=body, label=f"loop_{block.start}")
+            body = self.loop_body(block.start, block.start, loop_region.end, block.start)
+            loop_stmt = LoopStatement(header="while (true)", body=body, label=f"loop_{block.start}")
             next_idx = self.offset_to_index.get(loop_region.end, len(self.blocks))
             return [loop_stmt], next_idx
 
-        instructions = block.instructions
-        if not instructions:
-            return statements, block_idx + 1
-
-        term = instructions[-1]
-        statements.extend(self._translate(instructions[:-1]))
+        if block_idx in self.short_circuits:
+            block_idx, prefix = self.short_circuits[block_idx]
+            statements.extend(prefix)
+            block = self.blocks[block_idx]
+        else:
+            statements.extend(self._translate(block.instructions[:-1]))
+        term = block.terminator
 
         if is_conditional(term.mnemonic):
             target = parse_jump_target(term)
+            if term.mnemonic in {"JumpIfUndefinedOrNull", "JumpIfUndefinedOrNullConstant"}:
+                loop = self._build_for_in(block_idx, target, statements)
+                if loop:
+                    return loop
             loop_jump = self._loop_transfer(target)
             if loop_jump:
                 condition = self.translator.branch_expression(term, taken=True)
@@ -178,6 +265,69 @@ class Structurer:
             statements.append(SimpleStatement(text))
         return statements, block_idx + 1
 
+    def _build_for_in(
+        self, index: int, exit_offset: Optional[int], prefix: List[Statement]
+    ) -> Optional[Tuple[List[Statement], int]]:
+        if index + 4 >= len(self.blocks):
+            return None
+        setup, test, advance, first = self.blocks[index + 1:index + 5]
+        region = self.loop_regions.get(test.start)
+        if not region or region.end != exit_offset:
+            return None
+        if [item.mnemonic for item in setup.instructions[:-1]] != [
+            "ToObject", "ForInEnumerate", "ForInPrepare", "LdaZero"
+        ]:
+            return None
+        if len(advance.instructions) != 2:
+            return None
+        next_key, skip = advance.instructions
+        if next_key.mnemonic != "ForInNext" or skip.mnemonic not in {"JumpIfUndefined", "JumpIfUndefinedConstant"}:
+            return None
+        step_index = self.offset_to_index.get(parse_jump_target(skip))
+        if step_index is None:
+            return None
+        step = self.blocks[step_index]
+        if step.end != region.end or step.instructions[0].mnemonic != "ForInStep":
+            return None
+
+        receiver, counter = next_key.args[:2]
+        to_object, enumerate_keys, prepare, _, zero_store = setup.instructions
+        cache_type, cache_keys, length = self.translator._expand_range(prepare.args[0])
+        if (to_object.args != [receiver] or enumerate_keys.args != [receiver]
+                or self.translator._expand_range(next_key.args[2]) != [cache_type, cache_keys]
+                or self.translator.translate(zero_store) != f"{counter} = ACCU"
+                or step.instructions[0].args != [counter]
+                or parse_jump_target(test.terminator) != region.end):
+            return None
+        # Older Ignition uses ForInContinue + JumpIfFalse and stores the
+        # incremented counter from ACCU. Newer versions update it in place.
+        if test.terminator.mnemonic in {"JumpIfForInDone", "JumpIfForInDoneConstant"}:
+            if len(test.instructions) != 1 or len(step.instructions) != 2:
+                return None
+            operands = test.terminator.args[1:]
+        elif test.terminator.mnemonic in {"JumpIfFalse", "JumpIfFalseConstant"}:
+            if (len(test.instructions) != 2 or test.instructions[0].mnemonic != "ForInContinue"
+                    or len(step.instructions) != 3 or self.translator.translate(step.instructions[1]) != f"{counter} = ACCU"):
+                return None
+            operands = test.instructions[0].args
+        else:
+            return None
+        if operands != [counter, length]:
+            return None
+
+        body = self.loop_body(test.start, first.start, step.start, step.start)
+        key = "ACCU"
+        if body and isinstance(body[0], SimpleStatement):
+            store = re.fullmatch(r"(r\d+) = ACCU", body[0].text)
+            if store:
+                key = store[1]
+                body[0] = SimpleStatement(f"ACCU = {key}")
+        source = "ACCU"
+        if prefix and isinstance(prefix[-1], SimpleStatement) and prefix[-1].text.startswith("ACCU = "):
+            source = prefix.pop().text.removeprefix("ACCU = ")
+        prefix.append(LoopStatement(f"for ({key} in {source})", body, f"loop_{test.start}"))
+        return prefix, step_index + 1
+
     def _loop_transfer(self, target: Optional[int]) -> Optional[List[Statement]]:
         if target is None or not self.active_loops:
             return None
@@ -185,7 +335,7 @@ class Structurer:
             region = self.loop_regions[start]
             if target == region.end:
                 return [SimpleStatement(f"break loop_{start}")]
-            if target == region.start:
+            if target == region.start or target == self.active_loops[start]:
                 return [SimpleStatement(f"continue loop_{start}")]
 
         inner = self.loop_regions[max(self.active_loops)]
@@ -247,6 +397,7 @@ class Structurer:
                 join_candidate = parse_jump_target(last_term)
                 if (
                     join_candidate and join_candidate > target
+                    and join_candidate not in self.active_loops.values()
                     and (not self.active_loops
                          or join_candidate < self.loop_regions[max(self.active_loops)].end)
                 ):

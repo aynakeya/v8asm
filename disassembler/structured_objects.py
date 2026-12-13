@@ -10,9 +10,10 @@ from .disassembler import (
     _map_type,
     _read_smi,
     _read_u32,
+    _target_object,
 )
 from .model import BytecodeArray, ParsedDisassembly
-from .serializer import Reference, SerializedObject
+from .serializer import Reference, SerializedObject, js_string_length, string_encoding
 
 
 ReferenceEncoder = Callable[[Reference | None], dict[str, Any] | None]
@@ -78,14 +79,14 @@ class StructuredObjectEncoder:
         if obj.map_reference in self.literal_maps:
             object_type, witness = self.literal_maps[obj.map_reference]
             return object_type, {"kind": "bytecode_literal_map", "witness_object_index": witness}
-        if _decode_string(obj, self.parsed.profile, self.parsed.tagged_size) is not None:
-            return "String", {
-                "kind": "serialized_string_layout",
-                **({"map_name": map_name} if map_name else {}),
-            }
+        if string_encoding(map_name) is not None:
+            if obj.string_value(map_name, self.parsed.tagged_size) is None:
+                return "SerializedObject", {"kind": "unresolved", "map_name": map_name}
+            return "String", {"kind": "serialized_string_layout", "map_name": map_name}
         map_type = _map_type(obj, self.parsed.profile)
         special = {
             "arrayboilerplatedescriptionmap": "ArrayBoilerplateDescription",
+            "bigintmap": "BigInt",
             "fixedarraymap": "FixedArray",
             "fixedcowarraymap": "FixedArray",
             "fixeddoublearraymap": "FixedDoubleArray",
@@ -120,7 +121,7 @@ class StructuredObjectEncoder:
         object_type = record["type"]
         if object_type == "String":
             value = _decode_string(obj, self.parsed.profile, self.parsed.tagged_size)
-            record.update(value=value, length=len(value or ""))
+            record.update(value=value, length=js_string_length(value))
         elif object_type == "FixedArray":
             values = _fixed_array_object_values(obj, self.parsed.tagged_size)
             record.update(
@@ -131,6 +132,11 @@ class StructuredObjectEncoder:
             )
         elif object_type in {"FixedDoubleArray", "HeapNumber"}:
             self._populate_numbers(record, obj)
+        elif object_type == "BigInt":
+            record["value"] = self._bigint_value(obj)
+        elif object_type == "TemplateObjectDescription":
+            for name, slot in self.parsed.profile.template_object_layout.items():
+                record[name] = self.encode_reference(obj.references.get(slot * self.parsed.tagged_size))
         elif object_type == "ArrayBoilerplateDescription":
             image, present = obj.image()
             elements_kind = _read_smi(
@@ -148,6 +154,21 @@ class StructuredObjectEncoder:
         elif object_type == "ScopeInfo":
             self._populate_scope_info(record, obj)
         return record
+
+    def _bigint_value(self, obj: SerializedObject) -> str:
+        layout = self.parsed.profile.number_layout
+        size = self.parsed.tagged_size
+        image, present = obj.image()
+        bits = _read_u32(image, present, layout["bigint_bitfield_slot"] * size)
+        if bits is None:
+            raise ValueError(f"missing BigInt bitfield in object {obj.index}")
+        length = (bits >> layout["bigint_length_shift"]) & layout["bigint_length_mask"]
+        start = layout["bigint_digits_slot"] * size
+        # x64 digits are uintptr_t even when tagged pointers are compressed.
+        if start + length * 8 != obj.size or not all(present[start:]):
+            raise ValueError(f"invalid BigInt digits in object {obj.index}")
+        magnitude = int.from_bytes(image[start:], "little")
+        return hex(-magnitude if bits & layout["bigint_sign_mask"] else magnitude)
 
     def _populate_numbers(self, record: dict[str, Any], obj: SerializedObject) -> None:
         layout = self.parsed.profile.number_layout
@@ -179,68 +200,112 @@ class StructuredObjectEncoder:
             record.update(length=length, elements=values)
 
     def _populate_class_boilerplate(self, record, obj):
-        layout = self.parsed.profile.class_boilerplate_layout
+        profile = self.parsed.profile
+        layout = profile.class_boilerplate_layout
         size = self.parsed.tagged_size
         slots = layout["slots"]
-        image, present = obj.image()
-        count = _read_smi(image, present, slots["arguments_count"] * size, size)
+        count = _read_smi(*obj.image(), slots["arguments_count"] * size, size)
+        first = layout["arguments"]["first_dynamic"]
         members = []
-        supported = count is not None
-        for prefix in ("static", "instance"):
-            for name, empty_name in (("elements_template", "emptyslowelementdictionary"),
-                                     ("computed_properties", "emptyfixedarray")):
-                ref = obj.references.get(slots[f"{prefix}_{name}"] * size)
-                encoded = self.encode_reference(ref)
-                description = (encoded or {}).get("description", "").replace("_", "").lower()
-                if empty_name == "emptyfixedarray":
-                    empty = ref is not None and ref.kind == "root" and self.parsed.profile.root_names[ref.values[0]].replace("_", "").lower() == empty_name
+        supported = count is not None and count >= first
+        for side in ("static", "instance"):
+            for field in ("properties_template", "elements_template", "computed_properties"):
+                ref = obj.references.get(slots[f"{side}_{field}"] * size)
+                target = _target_object(ref, self.parsed.objects)
+                if target is None:
+                    root = ""
+                    if ref and ref.kind == "root" and ref.values[0] < len(profile.root_names):
+                        root = profile.root_names[ref.values[0]].replace("_", "").lower()
+                    supported &= (field, root) in {
+                        ("elements_template", "emptyslowelementdictionary"),
+                        ("computed_properties", "emptyfixedarray"),
+                    }
+                    continue
+                if field == "computed_properties":
+                    entries = self._computed_members(target, layout)
                 else:
-                    empty = empty_name in description
-                supported &= empty
-            ref = obj.references.get(slots[f"{prefix}_properties_template"] * size)
-            target = self.parsed.objects[ref.object_index] if ref and ref.object_index is not None else None
-            if target is None:
-                supported = False
-                continue
-            raw, available = target.image()
-            count_offset = size + layout["descriptor_count_offset"]
-            if not all(available[count_offset:count_offset + 2]):
-                supported = False
-                continue
-            length = int.from_bytes(raw[count_offset:count_offset + 2], "little")
-            capacity_offset = size + layout["descriptor_capacity_offset"]
-            capacity = int.from_bytes(raw[capacity_offset:capacity_offset + 2], "little")
-            start = layout["descriptor_header_slots"] * size + layout["descriptor_header_bytes"]
-            fields = layout["descriptor_fields"]
-            # The template may instead be a dictionary. Validate the source-derived
-            # descriptor layout without relying on embedder-specific root indices.
-            if not 0 < length <= capacity or start + capacity * len(fields) * size != target.size:
-                supported = False
-                continue
-            for index in range(length):
-                slot = start // size + index * len(fields)
-                key = self._tagged_value(target, slot + fields.index("key"))
-                value_slot = slot + fields.index("value")
-                value = self._tagged_value(target, value_slot)
-                details = self._tagged_value(target, slot + fields.index("details"))
-                values = {"method": value}
-                value_ref = target.references.get(value_slot * size)
-                pair = self.parsed.objects[value_ref.object_index] if value_ref and value_ref.object_index is not None else None
-                accessor = (details and details.get("kind") == "smi" and
-                            (details["value"] >> layout["property_kind_shift"]) & layout["property_kind_mask"] == layout["property_accessor_kind"])
-                if accessor and pair is not None and pair.size == (1 + len(layout["accessor_slots"])) * size:
-                    values = {kind: self._tagged_value(pair, pair_slot)
-                              for kind, pair_slot in layout["accessor_slots"].items()}
-                for kind, placeholder in values.items():
-                    if placeholder and placeholder.get("kind") == "smi":
-                        argument = placeholder["value"]
-                        if layout["arguments"]["first_dynamic"] <= argument < (count or 0):
-                            members.append({"key": key, "kind": kind,
-                                            "argument_index": argument, "static": prefix == "static"})
-        used = {member["argument_index"] for member in members}
-        supported &= used == set(range(layout["arguments"]["first_dynamic"], count or 0))
+                    entries = self._template_members(target, layout, field == "elements_template")
+                if entries is None:
+                    supported = False
+                    continue
+                for member in entries:
+                    if first <= member["argument_index"] < (count or 0):
+                        members.append({**member, "static": side == "static"})
+
+        # Dictionary iteration order is unrelated to the DefineClass argument order.
+        members.sort(key=lambda member: member["argument_index"])
+        used = [member[key] for member in members for key in ("key_index", "argument_index") if key in member]
+        supported &= len(used) == (count or 0) - first and all(i == arg for i, arg in enumerate(used, first))
         record.update(arguments_count=count, argument_indices=layout["arguments"],
                       members=members, supported=supported)
+
+    def _computed_members(self, obj, layout):
+        entries = []
+        shift = layout["computed_key_shift"]
+        for flags in _fixed_array_object_values(obj, self.parsed.tagged_size):
+            if not isinstance(flags, int):
+                return None
+            kind = flags & ((1 << shift) - 1)
+            if kind >= len(layout["computed_kinds"]):
+                return None
+            name = layout["computed_kinds"][kind]
+            if name not in {"Data", "Getter", "Setter"}:
+                return None
+            key = (flags >> shift) & layout["computed_key_mask"]
+            entries.append({"key_index": key, "kind": "method" if name == "Data" else name.lower(),
+                            "argument_index": key + 1})
+        return entries
+
+    def _template_members(self, obj, layout, numeric):
+        size = self.parsed.tagged_size
+        raw, available = obj.image()
+        shape = "number" if numeric else "name"
+        if _map_type(obj, self.parsed.profile) == shape + "dictionarymap":
+            dictionary = self.parsed.profile.dictionary_layout
+            fields = dictionary[shape]["fields"]
+            # HashTable indices are relative to the FixedArray data.
+            start = 2 + dictionary["prefix_start"] + dictionary[shape]["prefix_size"]
+            capacity = _read_smi(raw, available, (2 + dictionary["capacity_index"]) * size, size)
+            if capacity is None or capacity < 0:
+                return None
+            length = capacity
+        elif numeric:
+            return None
+        else:
+            count_offset = size + layout["descriptor_count_offset"]
+            capacity_offset = size + layout["descriptor_capacity_offset"]
+            if not all(available[count_offset:count_offset + 2]):
+                return None
+            length = int.from_bytes(raw[count_offset:count_offset + 2], "little")
+            capacity = int.from_bytes(raw[capacity_offset:capacity_offset + 2], "little")
+            start = layout["descriptor_header_slots"] + layout["descriptor_header_bytes"] // size
+            fields = layout["descriptor_fields"]
+            if not 0 < length <= capacity:
+                return None
+        if (start + capacity * len(fields)) * size != obj.size:
+            return None
+
+        members = []
+        for index in range(length):
+            slot = start + index * len(fields)
+            details = _read_smi(raw, available, (slot + fields.index("details")) * size, size)
+            if details is None:
+                continue
+            value_offset = (slot + fields.index("value")) * size
+            kind = (details >> layout["property_kind_shift"]) & layout["property_kind_mask"]
+            if kind == layout["property_accessor_kind"]:
+                pair = _target_object(obj.references.get(value_offset), self.parsed.objects)
+                if pair is None or pair.size != (1 + len(layout["accessor_slots"])) * size:
+                    continue
+                values = {name: _read_smi(*pair.image(), pair_slot * size, size)
+                          for name, pair_slot in layout["accessor_slots"].items()}
+            else:
+                values = {"method": _read_smi(raw, available, value_offset, size)}
+            for name, argument in values.items():
+                if argument is not None:
+                    members.append({"key": self._tagged_value(obj, slot + fields.index("key")),
+                                    "kind": name, "argument_index": argument})
+        return members
 
     def _value(self, value: int | Reference) -> dict[str, Any]:
         if isinstance(value, int):
@@ -318,6 +383,33 @@ class StructuredObjectEncoder:
             entries=entries,
         )
 
+    def _scope_names_from_table(self, reference: Reference | None, count: int) -> list[Reference]:
+        table = _target_object(reference, self.parsed.objects)
+        if table is None or _map_type(table, self.parsed.profile) != "nametoindexhashtablemap":
+            return []
+        layout = self.parsed.profile.dictionary_layout
+        shape = layout["name_to_index"]
+        values = _fixed_array_object_values(table, self.parsed.tagged_size)
+        start = layout["prefix_start"] + shape["prefix_size"]
+        stride = shape["entry_size"]
+        if len(values) < start:
+            return []
+        capacity = values[layout["capacity_index"]]
+        if not isinstance(capacity, int) or start + capacity * stride != len(values):
+            return []
+
+        # Hash order is unrelated to the local index stored by ScopeInfo::Create.
+        names = {}
+        for slot in range(start, len(values), stride):
+            index = values[slot + shape["value_index"]]
+            if not isinstance(index, int):
+                continue
+            name = values[slot + shape["key_index"]]
+            if not isinstance(name, Reference) or not 0 <= index < count or index in names:
+                return []
+            names[index] = name
+        return [names[i] for i in range(count)] if len(names) == count else []
+
     def _populate_scope_info(
         self, record: dict[str, Any], obj: SerializedObject
     ) -> None:
@@ -360,28 +452,24 @@ class StructuredObjectEncoder:
         ):
             slot += 1
         inlined = context_count < layout.max_inlined_local_names
-        names: list[dict[str, Any]] = []
         names_container = None
         if inlined:
-            for local_index in range(context_count):
-                name = self.encode_reference(
-                    obj.references.get((slot + local_index) * tagged_size)
-                )
-                names.append(
-                    {
-                        "local_index": local_index,
-                        "context_slot": context_header_length + local_index,
-                        "name": name,
-                    }
-                )
+            references = [obj.references.get((slot + i) * tagged_size) for i in range(context_count)]
             info_slot = slot + context_count
         else:
-            names_container = self.encode_reference(
-                obj.references.get(slot * tagged_size)
-            )
+            table = obj.references.get(slot * tagged_size)
+            names_container = self.encode_reference(table)
+            references = self._scope_names_from_table(table, context_count)
             info_slot = slot + 1
 
-        for local_index, local in enumerate(names):
+        names = []
+        for local_index, reference in enumerate(references):
+            local = {
+                "local_index": local_index,
+                "context_slot": context_header_length + local_index,
+                "name": self.encode_reference(reference),
+            }
+            names.append(local)
             local["info"] = _read_smi(
                 image,
                 present,
@@ -391,6 +479,9 @@ class StructuredObjectEncoder:
             if local["info"] is not None:
                 init_flag = (local["info"] >> layout.local_initialization_shift) & layout.local_initialization_mask
                 local["needs_initialization"] = init_flag == layout.needs_initialization_value
+                # ScopeInfo::ContextLocalIsParameter uses ParameterNumberBits::kMax for locals.
+                number = (local["info"] >> layout.local_parameter_shift) & layout.local_parameter_mask
+                local["parameter_index"] = None if number == layout.local_parameter_mask else number
         record.update(
             flags=flags,
             scope_type=scope_type,

@@ -87,8 +87,19 @@ Smi 表示为 `{"kind": "smi", "value": 3}`。引用示例：
 - `type_evidence`：说明类型判断的依据；map 名称必须有 profile/对象布局证据。
 
 未知 cache/attached 引用保持 `unresolved`，不能猜 V8 instance type 或应用名称。
+有地址而无法证明类型的只读区引用保留 `external_identity`，类型为 `ReadOnlyObject`。
+`String.length` 按 JavaScript 的 UTF-16 码元计数，不是字节数或 Unicode 码点数。
 
-## 数值常量
+## 数值与模板常量
+
+`BigInt.value` 是可带负号的十六进制整数字符串，例如 `"0x20000000000001"`。
+长度、符号从 V8 堆对象的位域解析，数字部分按小端读取。x64 即使开启指针压缩，
+每个 digit 仍占 8 字节。恢复为带 `n` 后缀的 JS 字面量，不经过浮点数。
+
+`TemplateObjectDescription.raw_strings` 和 `cooked_strings` 分别引用原始片段和
+转义后的 FixedArray。两者可以指向同一份数据，运行时仍需构造两个不同的冻结数组。
+非法转义的 cooked 元素为 undefined 引用。`GetTemplateObject` 的常量操作数可提供
+类型证据，调用点由函数的 BytecodeArray 地址和指令偏移共同确定。
 
 `HeapNumber.value` 与 `FixedDoubleArray.elements[]` 中的数值使用
 `{"kind": "float64", "bits": "0x8000000000000000"}`。`bits` 是 IEEE-754 binary64 的
@@ -110,8 +121,13 @@ Smi 表示为 `{"kind": "smi", "value": 3}`。引用示例：
 ## 指令和词法关系
 
 `BytecodeArray` 包含标量元数据、`constant_pool_address`、handler 条目和结构化指令。
+`incoming_new_target_or_generator_register` 是从零开始的入口寄存器编号，无入口时为
+`null`。构造调用把 `new.target` 放在这里，生成器则用它保存恢复状态。旧 JSON 没有
+此字段时不按寄存器顺序推断。
 指令记录 bytecode/file offset、原始字节、mnemonic、operand scale、有类型的原始
 operand、translator 参数 token，以及存在时的明确 jump target。
+`CallJSRuntime` 的原始 `NativeContextIndex` 保留为整数，已识别的参数 token 使用
+该版本 `contexts.h` 对应的 `[Reflect.apply]`、`[Reflect.construct]` 等名称。
 
 `SharedFunctionInfo` 链接 `bytecode_address` 和可得的 `scope_info_address`。
 可解码时，`ScopeInfo` 与其关联的 `SharedFunctionInfo` 同时输出 `function_kind`
@@ -119,9 +135,14 @@ operand、translator 参数 token，以及存在时的明确 jump target。
 从对应 tag 的 `function-kind.h`、`scope-info.tq` 生成，不按函数名猜测；旧 JSON 缺少
 该字段时 decompiler 不进行依赖函数类型的方法内联。
 `ScopeInfo.context_locals` 使用精确 V8 源码生成的布局，同时记录 local index 和真实
-context slot。`CreateClosure` 引用的 SFI 构成 decompiler 使用的词法函数树。
+context slot。对于超过内联限制的大型作用域，`context_local_names_container` 指向
+`NameToIndexHashTable`。按表值中的局部索引排列变量名，不能使用哈希桶顺序。布局、
+容量或索引集合不能完整对应时保留容器引用，不推测槽位。
+`CreateClosure` 引用的 SFI 构成 decompiler 使用的词法函数树。
 
 可解码的 local 还包含布尔字段 `needs_initialization`，来自 `VariableProperties.init_flag`；
+`parameter_index` 来自同一位域中的 `parameter_number`，从零开始，非形参为 `null`。
+旧 JSON 字段缺失时不根据赋值方向猜测参数名。
 有明确外层作用域时，`ScopeInfo.outer_scope_info` 保存标准 reference 记录。
 尾部可选 PositionInfo、函数变量、推导函数名等字段共同决定外层引用的位置，不能使用
 跨版本固定偏移。字段缺失或引用未解析不代表已经初始化，也不代表不存在外层作用域。
@@ -132,14 +153,17 @@ context slot。`CreateClosure` 引用的 SFI 构成 decompiler 使用的词法�
 
 - `arguments_count`：DefineClass 的参数数量；
 - `argument_indices`：constructor、prototype、first_dynamic 的源码定义索引；
-- `members`：真实 `key` 引用、`kind`（method/getter/setter）、`argument_index` 和 `static`；
+- `members`：字符串引用或数字键 `key`，计算键则使用 `key_index` 指向已求值的参数；
+  同时记录 `kind`（method/getter/setter）、`argument_index` 和 `static`；
 - `supported`：当前 decoder 是否完整消费受支持 template 的动态参数。
 
 字段布局来自对应 tag 的 `literal-objects.h`、`descriptor-array.tq`、`struct.tq` 和
 `property-details.h`。旧版 ClassBoilerplate 继承 FixedArray，新版继承 Struct，不能
 使用相同偏移；旧版依靠 DefineClass 操作数的常量来源确认 boilerplate 身份。
-descriptor 的容量、有效条目数、属性 kind 和参数范围共同参与验证，不扫描任意对象
-猜测成员。`supported=false` 不代表没有成员，只表示不能完整恢复为原生 class。
+除 descriptor 外，已支持普通 NameDictionary、NumberDictionary 和计算属性表。
+字典按 `hash-table.h` 和 `dictionary.h` 中的容量、前缀长度及字段顺序读取，按
+`DefineClass` 动态参数顺序排列成员。参数必须完整且只消费一次。
+`supported=false` 不代表没有成员，只表示不能完整恢复为原生 class。
 
 handler table 的位域从各 tag 的 `handler-table.h` 生成；JSON 中的 `handler` 已是
 解码后的 bytecode offset，消费者无需再次移位。

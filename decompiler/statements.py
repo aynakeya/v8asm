@@ -46,13 +46,31 @@ class IfStatement(Statement):
 
 
 @dataclass
+class SwitchStatement(Statement):
+    subject: str
+    cases: list[tuple[str | None, list[Statement]]]
+
+    def render(self, indent: int = 0) -> List[str]:
+        lines = [f"{INDENT * indent}switch ({self.subject}) {{"]
+        for value, body in self.cases:
+            label = "default" if value is None else f"case {value}"
+            lines.append(f"{INDENT * (indent + 1)}{label}:" + (" {" if body else ""))
+            for statement in body:
+                lines.extend(statement.render(indent + 2))
+            if body:
+                lines.append(f"{INDENT * (indent + 1)}}}")
+        lines.append(f"{INDENT * indent}}}")
+        return lines
+
+
+@dataclass
 class LoopStatement(Statement):
-    condition: str
+    header: str
     body: List[Statement] = field(default_factory=list)
     label: Optional[str] = None
 
     def render(self, indent: int = 0) -> List[str]:
-        lines = [f"{INDENT * indent}while ({self.condition}) {{"]
+        lines = [f"{INDENT * indent}{self.header} {{"]
         if self.label:
             lines.insert(0, f"{INDENT * indent}{self.label}:")
         for stmt in self.body:

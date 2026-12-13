@@ -3,6 +3,7 @@
     "constant_pool_slot_delta": 4,
     "frame_size_slot_delta": 5,
     "handler_table_slot_delta": 3,
+    "incoming_register_offset_from_frame": 8,
     "parameter_encoding": "count_u16",
     "source_position_table_slot_delta": 2
   },
@@ -1761,6 +1762,14 @@
       "first_dynamic": 3,
       "prototype": 2
     },
+    "computed_key_mask": 536870911,
+    "computed_key_shift": 2,
+    "computed_kinds": [
+      "Data",
+      "Getter",
+      "Setter",
+      "AutoAccessor"
+    ],
     "descriptor_capacity_offset": 0,
     "descriptor_count_offset": 2,
     "descriptor_fields": [
@@ -1782,6 +1791,32 @@
       "static_elements_template": 3,
       "static_properties_template": 2
     }
+  },
+  "dictionary_layout": {
+    "capacity_index": 2,
+    "name": {
+      "fields": [
+        "key",
+        "value",
+        "details"
+      ],
+      "prefix_size": 3
+    },
+    "name_to_index": {
+      "entry_size": 2,
+      "key_index": 0,
+      "prefix_size": 0,
+      "value_index": 1
+    },
+    "number": {
+      "fields": [
+        "key",
+        "value",
+        "details"
+      ],
+      "prefix_size": 1
+    },
+    "prefix_start": 3
   },
   "handler_table_layout": {
     "offset_mask": 268435455,
@@ -1813,7 +1848,16 @@
     "define_keyed_set_function_name": 1,
     "object_literal_null_prototype": 16
   },
+  "native_context_calls": {
+    "8": "Reflect.apply",
+    "9": "Reflect.construct"
+  },
   "number_layout": {
+    "bigint_bitfield_slot": 1,
+    "bigint_digits_slot": 2,
+    "bigint_length_mask": 1073741823,
+    "bigint_length_shift": 1,
+    "bigint_sign_mask": 1,
     "fixed_double_data_slot": 2,
     "fixed_double_length_slot": 1,
     "heap_number_value_slot": 1,
@@ -5018,6 +5062,8 @@
     "inferred_function_name_bit": 14,
     "local_initialization_mask": 1,
     "local_initialization_shift": 4,
+    "local_parameter_mask": 65535,
+    "local_parameter_shift": 6,
     "max_inlined_local_names": 75,
     "min_context_extended_slots": 3,
     "min_context_slots": 2,
@@ -5115,6 +5161,10 @@
     "901": "ConsOneByteStringMap",
     "941": "SlicedTwoByteStringMap",
     "981": "SlicedOneByteStringMap"
+  },
+  "template_object_layout": {
+    "cooked_strings": 2,
+    "raw_strings": 1
   },
   "version": "13.2.152.41",
   "version_hash": 490144169

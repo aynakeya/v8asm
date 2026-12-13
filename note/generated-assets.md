@@ -48,7 +48,9 @@ uv run python -m disassembler.generate_profiles \
 ```
 
 embedder root 布局的源码来源固定在 `generate_profiles.py` 的 `ROOT_LAYOUT_SOURCES`。
-当前 `11.3.244.8-node.38` 对应 [Node 官方 v20.20.2 源码](https://github.com/nodejs/node/tree/v20.20.2/deps/v8)。
+当前 `10.2.154.26-node.39` 和 `11.3.244.8-node.38` 分别对应
+[Node v18.20.8](https://github.com/nodejs/node/tree/v18.20.8/deps/v8) 和
+[Node v20.20.2](https://github.com/nodejs/node/tree/v20.20.2/deps/v8) 的官方源码。
 有该 tag 的本地 Node Git 仓库时：
 
 ```bash
@@ -67,15 +69,18 @@ uv run python -m disassembler.generate_profiles \
   --output-dir disassembler/profiles
 ```
 
-此路径读取 `heap-symbols.h`、`accessors.h`、`roots.h`、`static-roots.h`。输出位于
-`disassembler/profiles/root_layouts/`，包含源码仓库/revision、四个文件的 SHA-256，
+上述示例生成 Node 20 布局。Node 18 改用对应 tag 或源码目录和完整 V8 版本号。
+生成器读取 `heap-symbols.h`、`accessors.h`、`roots.h`，Node 20 还读取 `static-roots.h`。
+输出位于 `disassembler/profiles/root_layouts/`，包含源码仓库/revision、输入文件的 SHA-256，
 以及源码解析得到的 root 名称、字符串、静态地址和 map。需要本机 C/C++ 预处理器。
 使用源码目录时必须由调用者确认其来源；记录的哈希可与已提交产物比较，生成器不把
 目录名字当成版本证明。修改来源或生成规则后重新生成，不直接编辑 layout JSON。
 
 数值对象的 `number_layout` 同样由标准 profile 命令生成，读取各 tag 的
-`heap-object.tq`、`primitive-heap-object.tq`、`fixed-array.tq`、`heap-number.tq` 与
-`globals.h`。不同 map 大小、tagged 宽度和 sentinel 不由 fixture 内的对象编号推断。
+`heap-object.tq`、`primitive-heap-object.tq`、`fixed-array.tq`、`heap-number.tq`、
+`bigint.h` 与 `globals.h`。模板字符串槽位取自 `template-objects.tq`，类的计算属性和
+字典布局来自 `literal-objects.h`、`hash-table.h`、`dictionary.h`，形参编号位域来自
+`scope-info.tq`。不用 fixture 的对象编号或某一版本的内存偏移推断其他版本。
 `numeric-literals` 已加入四个 Node runtime 的清单，复用同一生成入口。
 
 root 变体只补充这一组元数据，不宣称整个 Node/Electron 的 flags、serializer 和
@@ -88,6 +93,24 @@ uv run python -m disassembler input.jsc \
 
 cache 的数字版本哈希不能区分这种源码回移，不能自动猜测偏移。JSON 中
 `metadata.v8_version` 表示基础布局，`metadata.root_layout_version` 表示选中的 root 布局。
+
+## 旧版 Node 快照校准
+
+仅对已生成精确 root 布局的旧版 Node 做一次。运行下面的生成命令会执行指定的
+**可信 Node**，不执行用户提供的缓存。日常反汇编不需要执行 Node。
+
+```bash
+uv run python -m disassembler.generate_profiles \
+  --legacy-node "$HOME/.nvm/versions/node/v18.20.8/bin/node" --output-dir disassembler/profiles
+uv run python -m disassembler.generate_profiles \
+  --legacy-node "$HOME/.nvm/versions/node/v20.20.2/bin/node" --output-dir disassembler/profiles
+```
+
+旧格式把 RO 堆保存为对象流，`ReadOnlyHeapRef` 用的是页内偏移，页头长度因构建而异。
+生成器读出顺序字符串，再由对应 Node 将这些字符串作为数组字面量编译成探针。
+所有可比较的页内引用必须给出同一个页起点。Linux x64 的上述版本分别验证了 273 和
+536 个引用。`disassembler/profiles/legacy_snapshots/` 记录起点、实际版本、tagged 宽度、
+引用数量和只读区 SHA-256。未匹配的快照不能套用此布局。
 
 ## 完整应用诊断
 

@@ -94,10 +94,10 @@ flags-hash 映射时必须保留对应 runtime、cache 和验证结果作为依�
 profile 存在只表示解析器掌握该 tag 的静态布局，不等于所有 Electron、Node 或 Chromium
 构建形态都已经有真实样本验证。
 
-Node 20.20.2 向 `11.3.244.8-node.38` 回移了新增 root，数字版本哈希仍不能区分它
-与标准 V8。此 runtime 应使用 `--version 11.3.244.8-node.38`，选择由该 Node 官方
-源码生成的 root 布局。只传 `11.3.244.8` 或自动按 hash 选择时仍使用标准布局，
-可能把 `next` 解成 `resolve`；不能据此认为解析成功就已经正确。
+Node 18.20.8 和 20.20.2 的 root 表与同数字版本的上游 V8 有差异，需要显式使用
+`--version 10.2.154.26-node.39` 或 `--version 11.3.244.8-node.38`。
+只传数字版本或按 hash 自动选择仍使用标准布局，可能把 `writable` 错解为
+`yearMonthFromFields`，或把 `next` 错解为 `resolve`。
 该变体不改变 opcode、serializer 或其他对象布局。生成方法和源码溯源见
 [可复用的生成资产](generated-assets.md)。
 
@@ -178,16 +178,35 @@ V8 旧 serializer 的 Repeat 后面是对象编码，新版 RepeatRoot 后面才
 
 ## 快照字符串恢复
 
-当前 snapshot reader 支持 V8 11.9 至 13.6 使用的 page-image 格式，包括 static-roots
-和 relocatable snapshot。只会解码 map 已明确证明为 sequential one-byte 或 two-byte
-string 的对象。
+`--snapshot-blob` 可以接收独立 startup snapshot，也可以直接传含未压缩内嵌快照的
+Node 可执行文件。解析器只读映射，不启动该程序。例如：
+
+```bash
+NODE="$HOME/.nvm/versions/node/v18.20.8/bin/node"
+uv run python -m disassembler input.jsc --version 10.2.154.26-node.39 \
+  --snapshot-blob "$NODE" --format json > input.disasm.json
+uv run python -m decompiler input.disasm.json --runtime > input.decompiled.js
+```
+
+- V8 11.9 至 13.6 的页映像格式支持 static-roots 和可重定位快照。内嵌快照通过缓存
+  中的只读区校验和与版本定位；无头 payload 需提供独立快照。
+- 旧格式目前支持 Node 18.20.8（`10.2.154.26-node.39`）和 Node 20.20.2
+  （`11.3.244.8-node.38`）的已校准 Linux x64 构建。缓存不含只读区
+  校验和，必须由调用者提供实际匹配的运行时。解析器核对版本、magic、tagged 宽度及
+  已记录的只读区 SHA-256，再解析对象流。这个指纹证明布局适用于该快照，不能证明
+  任意同版本缓存都由它生成。校准方法见[生成资产](generated-assets.md)。
+
+只有 map 可明确识别的顺序单字节或双字节字符串才会解码。单字节按 Latin-1 读取，
+双字节按 UTF-16LE 读取，保留 NUL 和未配对的代理码元，不按可打印字符比例猜编码。
+提供快照后只按快照的实际布局解析只读区。没有快照时，只有指针压缩的构建才可能
+使用 `static-roots.h` 的静态偏移表；不能把表中的偏移套用到 8 字节槽位的 Node 上。
 
 以下对象不会被猜测展开：
 
 - Cons、External、Sliced 和 Thin string；
 - 未映射页洞或越界对象；
 - map 不能可靠识别的 read-only 引用；
-- V8 10.x 和 11.3 的旧 generic serializer snapshot 中尚未实现的字符串路径。
+- 未经校准的旧版对象流快照、压缩或分离存放的内嵌快照。
 
 不传 snapshot 时仍会完整解析 payload，只是把这些引用保留为
 `<read_only_空间,偏移>`。这比输出错误字符串更安全。

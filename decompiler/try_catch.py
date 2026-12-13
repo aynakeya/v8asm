@@ -1,20 +1,17 @@
 from __future__ import annotations
 
+from copy import copy
 import json
 import re
 from typing import List, Optional
 
-from .context import DecompilerContext, RESERVED_WORDS
+from .context import DecompilerContext
 from .instruction import Instruction
-from .objects import V8Address
 from .objects.bytecode import V8BytecodeArray
 from .statements import INDENT, indent_lines
 from .structurer import render_structured
 from .translator import InstructionTranslator
 from .utils import parse_jump_target
-
-
-IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 
 
 def _catch_cell(context, translator, instruction, name):
@@ -35,113 +32,20 @@ def _instruction_index_at_or_after(
     return None
 
 
-def _accu_load_expr(
-    translator: InstructionTranslator, instruction: Instruction
-) -> Optional[str]:
-    text = translator.translate(instruction).strip()
-    match = re.match(r"^ACCU\s*=\s*(.+)$", text)
-    if not match:
-        return None
-    expression = match.group(1).strip()
-    if "ACCU" in expression:
-        return None
-    return expression
-
-
-def _condition_with_load(condition: str, expression: str) -> Optional[str]:
-    if not condition or not expression or "ACCU" in expression:
-        return None
-    return re.sub(r"\bACCU\b", lambda _match: expression, condition)
-
-
-def _match_short_circuit_alternate(
-    translator: InstructionTranslator,
-    instructions: List[Instruction],
-    prefix_instructions: List[Instruction],
-    guarded_entry_offset: int,
-    suffix_start_index: Optional[int],
-) -> Optional[tuple[List[Instruction], str, List[Instruction], List[Instruction]]]:
-    if suffix_start_index is None or suffix_start_index >= len(instructions):
-        return None
-    if len(prefix_instructions) < 4:
-        return None
-
-    first_load, first_jump, second_load, second_jump = prefix_instructions[-4:]
-    if parse_jump_target(first_jump) != guarded_entry_offset:
-        return None
-    alternate_offset = parse_jump_target(second_jump)
-    if alternate_offset is None:
-        return None
-
-    after_try_jump = instructions[suffix_start_index]
-    if after_try_jump.mnemonic not in {"Jump", "JumpConstant"}:
-        return None
-    final_offset = parse_jump_target(after_try_jump)
-    if final_offset is None:
-        return None
-
-    alternate_start_index = _instruction_index_at_or_after(
-        instructions, alternate_offset
-    )
-    final_suffix_index = _instruction_index_at_or_after(instructions, final_offset)
-    if (
-        alternate_start_index is None
-        or final_suffix_index is None
-        or not (
-            suffix_start_index < alternate_start_index < final_suffix_index
-        )
-    ):
-        return None
-
-    first_expression = _accu_load_expr(translator, first_load)
-    second_expression = _accu_load_expr(translator, second_load)
-    first_condition = translator.branch_expression(first_jump, taken=True)
-    second_condition = translator.branch_expression(second_jump, taken=False)
-    if (
-        first_expression is None
-        or second_expression is None
-        or first_condition is None
-        or second_condition is None
-    ):
-        return None
-
-    first_condition = _condition_with_load(first_condition, first_expression)
-    second_condition = _condition_with_load(second_condition, second_expression)
-    if first_condition is None or second_condition is None:
-        return None
-
-    setup = prefix_instructions[:-4]
-    alternate = instructions[alternate_start_index:final_suffix_index]
-    suffix = instructions[final_suffix_index:]
-    return setup, f"{first_condition} || {second_condition}", alternate, suffix
-
-
 def _catch_binding_name(
     context: DecompilerContext,
     translator: InstructionTranslator,
     instruction: Instruction,
 ) -> str:
-    if len(instruction.args) < 2:
+    scope = context.scope_for_instruction(translator.bytecode, instruction)
+    if scope is None:
         return "e"
-    token = instruction.args[1].strip()
-    if not (token.startswith("[") and token.endswith("]")):
-        return "e"
-    try:
-        index = int(token[1:-1])
-    except ValueError:
-        return "e"
-    entry = translator.constants.get(index)
-    if not entry or not isinstance(entry.raw, V8Address):
-        return "e"
-    name = context.scope_context_name(entry.raw)
-    if name and IDENT_RE.match(name) and name not in RESERVED_WORDS:
-        return name
-    if name:
-        match = re.search(r"#([^>]+)", name)
-        if match and IDENT_RE.match(match.group(1)) and match.group(1) not in RESERVED_WORDS:
-            return match.group(1)
-    # Destructured catch parameters have internal names such as `.catch`.
-    return f"{context.scope_variable(entry.raw.address)}_exception"
+    if scope.context_slot_names:
+        # Use the same disambiguated binding as captured reads and writes.
+        return context.scope_slot_name(scope, min(scope.context_slot_names))
+    # Text disassembly has names but no numbered bindings.
+    name = context.scope_local_name(scope, scope.context_slots[0]) if scope.context_slots else None
+    return name or f"{context.scope_variable(scope.address)}_exception"
 
 
 def _star_target(instruction: Instruction) -> Optional[str]:
@@ -520,198 +424,107 @@ def _render_try_catch_finally(
     return None
 
 
-def _render_single_try_catch(
-    context: DecompilerContext,
-    translator: InstructionTranslator,
-    instructions: List[Instruction],
-    entry,
-) -> Optional[List[str]]:
-    try_start_index = _instruction_index_at_or_after(instructions, entry.start)
-    try_end_index = _instruction_index_at_or_after(instructions, entry.end)
-    handler_index = _instruction_index_at_or_after(instructions, entry.handler)
-    if (
-        try_start_index is None
-        or try_end_index is None
-        or handler_index is None
-    ):
+def _catch_prologue(handler: List[Instruction]) -> Optional[tuple[int, Optional[Instruction]]]:
+    if [item.mnemonic for item in handler[:2]] == ["LdaTheHole", "SetPendingMessage"]:
+        return 2, None
+    if len(handler) < 4:
         return None
-
-    prefix_end_index = try_start_index
-    if try_start_index > 0:
-        scaffold = instructions[try_start_index - 1]
-        if (
-            scaffold.mnemonic == "Mov"
-            and scaffold.args
-            and scaffold.args[0] == "<context>"
-        ):
-            prefix_end_index = try_start_index - 1
-
-    skip_jump_index = (
-        try_end_index
-        if try_end_index < len(instructions)
-        and instructions[try_end_index].mnemonic in {"Jump", "JumpConstant"}
-        else None
-    )
-    resume_offset = (
-        parse_jump_target(instructions[skip_jump_index])
-        if skip_jump_index is not None
-        else None
-    )
-    suffix_start_index = (
-        _instruction_index_at_or_after(instructions, resume_offset)
-        if resume_offset is not None
-        else len(instructions)
-    )
-
-    try_instructions = instructions[try_start_index:try_end_index]
-    if not try_instructions:
+    save, create, context = handler[:3]
+    if (not _star_target(save) or create.mnemonic != "CreateCatchContext"
+            or create.args[0] != _star_target(save) or not _star_target(context)):
         return None
-    if skip_jump_index is None and try_instructions[-1].mnemonic != "Return":
+    push = 3
+    if (len(handler) >= 7 and handler[3].mnemonic == "LdaTheHole"
+            and handler[4].mnemonic == "SetPendingMessage"
+            and _load_source(handler[5]) == _star_target(context)):
+        push = 6
+    if handler[push].mnemonic != "PushContext":
         return None
-    catch_instructions = instructions[
-        handler_index : (
-            suffix_start_index
-            if suffix_start_index is not None
-            else len(instructions)
-        )
-    ]
-    if not catch_instructions:
+    return push + 1, create
+
+
+def _closed_region(items: List[Instruction], exit_offset: int | None = None) -> bool:
+    offsets = {item.offset for item in items}
+    return all((target := parse_jump_target(item)) is None or target in offsets
+               or target == exit_offset for item in items)
+
+
+def _render_catch_regions(context, translator, instructions, entries) -> Optional[List[str]]:
+    # Collapse disjoint, single-entry regions into statements. The ordinary
+    # structurer still handles guards, loops and joins around those statements.
+    if not entries or any(item.mnemonic.startswith("SwitchOn") for item in instructions):
         return None
+    offsets = {item.offset: index for index, item in enumerate(instructions)}
+    outer = copy(translator)
+    outer.overrides = translator.overrides.copy()
+    combined = []
+    cursor = 0
+    for entry in entries:
+        if not all(offset in offsets for offset in (entry.start, entry.end, entry.handler)):
+            return None
+        start, end, handler = offsets[entry.start], offsets[entry.end], offsets[entry.handler]
+        if start < cursor or not start < end <= handler:
+            return None
+        prefix = start
+        if start > cursor:
+            save = instructions[start - 1]
+            if save.mnemonic == "Mov" and save.args == ["<context>", f"r{entry.data}"]:
+                prefix -= 1
 
-    push_index = next(
-        (
-            index
-            for index, instruction in enumerate(catch_instructions)
-            if instruction.mnemonic == "PushContext"
-        ),
-        None,
-    )
-    if push_index is None:
+        if end == handler:
+            if instructions[end - 1].mnemonic not in {"Return", "Throw", "ReThrow"}:
+                return None
+            resume = len(instructions)
+        elif end + 1 == handler and instructions[end].mnemonic in {"Jump", "JumpConstant"}:
+            resume = offsets.get(parse_jump_target(instructions[end]))
+            if resume is None or resume <= handler:
+                return None
+        else:
+            return None
+
+        prologue = _catch_prologue(instructions[handler:resume])
+        if prologue is None:
+            return None
+        length, create = prologue
+        begin = handler + length
+        stop = resume
+        binding = ""
+        cells = []
+        if create is not None:
+            name = _catch_binding_name(context, translator, create)
+            binding = f" ({name})"
+            cells = _catch_cell(context, translator, create, name)
+            # A nested block can pop a different context. If the protected
+            # body returned, this pop (not a skip jump) delimits the suffix.
+            saved = instructions[begin - 1].args
+            pop = next((i for i in range(begin, resume)
+                        if instructions[i].mnemonic == "PopContext" and instructions[i].args == saved), None)
+            if pop is not None:
+                if end != handler and pop + 1 != resume:
+                    return None
+                stop, resume = pop, pop + 1
+            elif instructions[resume - 1].mnemonic not in {"Return", "Throw", "ReThrow"}:
+                return None
+
+        protected = instructions[start:end]
+        caught = instructions[begin:stop]
+        exit_offset = instructions[stop].offset if stop < len(instructions) else None
+        if not _closed_region(protected, entry.end) or not _closed_region(caught, exit_offset):
+            return None
+        lines = ["try {", *render_structured(translator, protected), f"}} catch{binding} {{"]
+        lines.extend(line.removeprefix(INDENT) for line in cells)
+        lines.extend(render_structured(translator, caught))
+        lines.append("}")
+        offset = instructions[prefix].offset
+        outer.overrides[offset] = "\n".join(lines)
+        combined.extend(instructions[cursor:prefix])
+        combined.append(Instruction(offset, "TryCatch", [], instructions[prefix].raw_line))
+        cursor = resume
+
+    combined.extend(instructions[cursor:])
+    if not _closed_region(combined):
         return None
-    pop_index = next(
-        (
-            index
-            for index, instruction in enumerate(
-                catch_instructions[push_index + 1 :], start=push_index + 1
-            )
-            if instruction.mnemonic == "PopContext"
-        ),
-        None,
-    )
-    catch_body = catch_instructions[
-        push_index + 1 : (
-            pop_index if pop_index is not None else len(catch_instructions)
-        )
-    ]
-    if not catch_body:
-        return None
-
-    prefix = instructions[:prefix_end_index]
-    suffix = (
-        instructions[suffix_start_index:]
-        if suffix_start_index is not None
-        else []
-    )
-    guard_condition: Optional[str] = None
-    prefix_lines: Optional[List[str]] = None
-    if prefix and resume_offset is not None:
-        guard = prefix[-1]
-        prefix_offsets = {instruction.offset for instruction in prefix[:-1]}
-        guard_is_branch_target = any(
-            parse_jump_target(instruction) == guard.offset
-            for instruction in prefix[:-1]
-        )
-        prefix_has_external_jump = any(
-            (target := parse_jump_target(instruction)) is not None
-            and target not in prefix_offsets
-            for instruction in prefix[:-1]
-        )
-        if (
-            not guard_is_branch_target
-            and not prefix_has_external_jump
-            and guard.mnemonic.startswith("JumpIf")
-            and parse_jump_target(guard) == resume_offset
-        ):
-            guard_condition = translator.branch_expression(guard, taken=False)
-            if guard_condition:
-                prefix = prefix[:-1]
-                if "ACCU" in guard_condition and prefix:
-                    last_text = translator.translate(prefix[-1]).strip()
-                    last_accu = re.match(r"^ACCU\s*=\s*(.+)$", last_text)
-                    if last_accu:
-                        expression = last_accu.group(1).strip()
-                        prefix = prefix[:-1]
-                        if "ACCU" not in expression:
-                            guard_condition = re.sub(
-                                r"\bACCU\b",
-                                lambda _match: expression,
-                                guard_condition,
-                            )
-                        else:
-                            prefix_lines = render_structured(translator, prefix)
-                            prefix_lines.append(f"{INDENT}{last_text}")
-
-    catch_context = next(
-        (
-            instruction
-            for instruction in catch_instructions[:push_index]
-            if instruction.mnemonic == "CreateCatchContext"
-        ),
-        None,
-    )
-    if catch_context is None:
-        return None
-    catch_name = _catch_binding_name(context, translator, catch_context)
-
-    try_lines = render_structured(translator, try_instructions)
-    catch_lines = render_structured(translator, catch_body)
-    if not try_lines or not catch_lines:
-        return None
-
-    try_catch_lines = [f"{INDENT}try {{"]
-    try_catch_lines.extend(indent_lines(try_lines))
-    try_catch_lines.append(f"{INDENT}}} catch ({catch_name}) {{")
-    try_catch_lines.extend(_catch_cell(context, translator, catch_context, catch_name))
-    try_catch_lines.extend(indent_lines(catch_lines))
-    try_catch_lines.append(f"{INDENT}}}")
-
-    output: List[str] = []
-    guarded_entry_offset = instructions[prefix_end_index].offset
-    alternate = _match_short_circuit_alternate(
-        translator,
-        instructions,
-        prefix,
-        guarded_entry_offset,
-        suffix_start_index,
-    )
-    if alternate is not None:
-        setup, condition, alternate_instructions, final_suffix = alternate
-        if setup:
-            output.extend(render_structured(translator, setup))
-        output.append(f"{INDENT}if ({condition}) {{")
-        output.extend(indent_lines(try_catch_lines))
-        output.append(f"{INDENT}}} else {{")
-        output.extend(
-            indent_lines(render_structured(translator, alternate_instructions))
-        )
-        output.append(f"{INDENT}}}")
-        if final_suffix:
-            output.extend(render_structured(translator, final_suffix))
-        return output
-
-    if prefix_lines is not None:
-        output.extend(prefix_lines)
-    elif prefix:
-        output.extend(render_structured(translator, prefix))
-    if guard_condition:
-        output.append(f"{INDENT}if ({guard_condition}) {{")
-        output.extend(indent_lines(try_catch_lines))
-        output.append(f"{INDENT}}}")
-    else:
-        output.extend(try_catch_lines)
-    if suffix:
-        output.extend(render_structured(translator, suffix))
-    return output
+    return render_structured(outer, combined)
 
 
 def render_simple_try_catch(
@@ -720,22 +533,15 @@ def render_simple_try_catch(
     translator: InstructionTranslator,
     instructions: List[Instruction],
 ) -> Optional[List[str]]:
-    rendered = _render_try_finally(context, bytecode, translator, instructions)
-    if rendered is not None:
-        return rendered
-    rendered = _render_try_catch_finally(
-        context, bytecode, translator, instructions
-    )
-    if rendered is not None:
-        return rendered
-    if len(bytecode.handler_entries) != 1 or any(
-        item.mnemonic.startswith("JumpLoop") for item in instructions
-    ):
+    entries = bytecode.handler_entries
+    if not entries:
         return None
-    for entry in bytecode.handler_entries:
-        rendered = _render_single_try_catch(
-            context, translator, instructions, entry
-        )
+    if len(entries) == 1:
+        rendered = _render_try_finally(context, bytecode, translator, instructions)
         if rendered is not None:
             return rendered
-    return None
+    if len(entries) == 2:
+        rendered = _render_try_catch_finally(context, bytecode, translator, instructions)
+        if rendered is not None:
+            return rendered
+    return _render_catch_regions(context, translator, instructions, entries)

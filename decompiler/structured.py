@@ -7,6 +7,7 @@ from typing import Any
 from .objects import (
     V8Address,
     V8ArrayBoilerplateDescription,
+    V8BigInt,
     V8BytecodeArray,
     V8FixedArray,
     V8FixedDoubleArray,
@@ -19,6 +20,7 @@ from .objects import (
     V8ScopeInfo,
     V8Smi,
     V8String,
+    V8TemplateObjectDescription,
     V8TrustedFixedArray,
     parse_object,
 )
@@ -88,6 +90,10 @@ def _populate_bytecode(
 ) -> None:
     obj.parameter_count = _integer(record, "parameter_count")
     obj.register_count = _integer(record, "register_count")
+    incoming = record.get("incoming_new_target_or_generator_register")
+    if incoming is not None and (type(incoming) is not int or not 0 <= incoming < obj.register_count):
+        raise StructuredDisassemblyError("incoming register is outside the BytecodeArray frame")
+    obj.incoming_register = incoming
     obj.frame_size = _integer(record, "frame_size")
     obj.file_offset = _integer(record, "file_offset")
     obj.handler_table_size = _integer(record, "handler_table_size")
@@ -174,6 +180,17 @@ def _populate_object(
             obj.value = _value(record["value"])
             if not isinstance(obj.value, float):
                 raise StructuredDisassemblyError("HeapNumber.value must be float64")
+    elif isinstance(obj, V8BigInt) and "value" in record:
+        value = record["value"]
+        if not isinstance(value, str) or not re.fullmatch(r"-?0x[0-9a-fA-F]+", value):
+            raise StructuredDisassemblyError("BigInt.value must be a signed hexadecimal integer")
+        obj.value = int(value, 16)
+    elif isinstance(obj, V8TemplateObjectDescription) and "raw_strings" in record:
+        raw = _value(record["raw_strings"])
+        cooked = _value(record.get("cooked_strings"))
+        if not isinstance(raw, V8Address) or not isinstance(cooked, V8Address):
+            raise StructuredDisassemblyError("template strings must reference arrays")
+        obj.raw_strings, obj.cooked_strings = raw, cooked
     elif isinstance(obj, V8BytecodeArray):
         _populate_bytecode(obj, record, records)
     elif isinstance(obj, V8SharedFunctionInfo):
@@ -252,7 +269,12 @@ def _populate_object(
             index = _integer(member, "argument_index")
             if not 0 <= index < obj.arguments_count:
                 raise StructuredDisassemblyError("class member argument index is out of range")
-            obj.members.append({**member, "key": _value(member["key"])})
+            if "key_index" in member:
+                if not 0 <= _integer(member, "key_index") < index:
+                    raise StructuredDisassemblyError("class key argument index is out of range")
+                obj.members.append(member)
+            else:
+                obj.members.append({**member, "key": _value(member["key"])})
     elif isinstance(obj, V8ScopeInfo):
         scope_type = record.get("scope_type")
         if scope_type is not None and not isinstance(scope_type, str):
@@ -274,12 +296,20 @@ def _populate_object(
             name = local.get("name")
             decoded = _value(name) if name is not None else "<unknown>"
             obj.context_slots.append(decoded)
-            obj.context_slot_names[_integer(local, "context_slot")] = decoded
+            slot = _integer(local, "context_slot")
+            obj.context_slot_names[slot] = decoded
+            if "parameter_index" in local:
+                parameter = local["parameter_index"]
+                if parameter is not None and (
+                    type(parameter) is not int or not 0 <= parameter < _integer(record, "parameter_count")
+                ):
+                    raise StructuredDisassemblyError("ScopeInfo parameter index is out of range")
+                obj.context_slot_parameters[slot] = parameter
             initialization = local.get("needs_initialization")
             if initialization is not None:
                 if not isinstance(initialization, bool):
                     raise StructuredDisassemblyError("ScopeInfo local needs_initialization must be a boolean")
-                obj.context_slot_initialization[_integer(local, "context_slot")] = initialization
+                obj.context_slot_initialization[slot] = initialization
 
 
 def load_structured_objects(document: Any) -> list[V8HeapObject]:

@@ -116,21 +116,17 @@ try {{
             ("StaContextSlot", ("r0", "[16]", "[0]")): "context_slot(r0, 16, 0) = ACCU",
             ("CallProperty", ("r7", "r8-r10", "[212]")): "ACCU = __v8_call(r7, r8, r9, r10)",
             ("TestTypeOf", ("#1",)): 'ACCU = (typeof ACCU === "string")',
-            ("JumpIfForInDone", ("[61]", "r6", "r5")): "if (ForInDone(r6, r5)) goto ?",
             ("BitwiseAndSmi.Wide", ("[128]", "[10]")): "ACCU = (ACCU & 128)",
             ("ShiftRight", ("a0", "[13]")): "ACCU = (arg0 >> ACCU)",
             ("TestUndefined", ()): "ACCU = (ACCU === undefined)",
             ("CreateMappedArguments", ()): "ACCU = arguments",
-            ("ForInNext", ("r2", "r6", "r3-r4", "[2]")): "ACCU = ForInNext(r2, r6, r3, r4, [2])",
             (
                 "GetEnumeratedKeyedProperty",
                 ("a0", "r6", "r3", "[12]"),
-            ): "ACCU = GetEnumeratedKeyedProperty(arg0, r6, r3)",
-            ("ForInStep", ("r6",)): "r6 = ForInStep(r6)",
+            ): "ACCU = arg0[ACCU]",
             ("JumpIfFalseConstant", ("[34]",)): "if (!ACCU) goto ?",
             ("JumpIfUndefinedConstant", ("[20]",)): "if (ACCU === undefined) goto ?",
             ("JumpIfNull", ("[72]",)): "if (ACCU === null) goto ?",
-            ("JumpIfForInDoneConstant", ("[33]", "r14", "r13")): "if (ForInDone(r14, r13)) goto ?",
         }
         for (mnemonic, args), expected in cases.items():
             with self.subTest(mnemonic=mnemonic):

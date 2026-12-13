@@ -25,6 +25,7 @@ from .normalization import (
     find_default_parameter_initializers,
     prologue_initialized_names,
 )
+from .recovery.common import MEMBER_KINDS
 from .value_formatter import ValueFormatter
 
 
@@ -114,7 +115,6 @@ class DecompilerContext:
         self._build_scope_and_closure_indexes()
         self.context_flow = ContextFlow(self)
         self._build_context_bindings()
-        self._infer_parameter_names()
         self._infer_parameter_defaults()
         for obj in self.objects:
             if isinstance(obj, V8BytecodeArray):
@@ -133,8 +133,8 @@ class DecompilerContext:
         used: set[str] = set()
         lexical_names = {
             name for scope in self.objects if isinstance(scope, V8ScopeInfo)
-            for slot in scope.context_slot_names
-            if (name := self._scope_slot_name(scope, slot)) is not None
+            for raw in scope.context_slot_names.values()
+            if (name := self.scope_local_name(scope, raw)) is not None
         }
         for function, base in zip(functions, bases):
             seen[base] += 1
@@ -144,7 +144,7 @@ class DecompilerContext:
             suffix = 2
             unique = candidate
             # Method temporaries are synthetic bindings, not source declarations.
-            is_method = function.func_kind in {"ConciseMethod", "GetterFunction", "SetterFunction"}
+            is_method = function.func_kind in MEMBER_KINDS
             while unique in used or (is_method and unique in lexical_names):
                 unique = f"{candidate}_{suffix}"
                 suffix += 1
@@ -247,10 +247,8 @@ class DecompilerContext:
             owner_names = used_names.setdefault(bytecode_address, Counter())
             for scope in scopes:
                 for slot in sorted(scope.context_slot_names):
-                    strict_name = self._scope_slot_name(scope, slot)
-                    base = strict_name or (
-                        f"context_{scope.address:012x}_{slot}"
-                    )
+                    strict_name = self.scope_local_name(scope, scope.context_slot_names[slot])
+                    base = strict_name or f"context_{scope.address:012x}_{slot}"
                     owner_names[base] += 1
                     name = (
                         base
@@ -266,6 +264,11 @@ class DecompilerContext:
                             bytecode, slot, scope.address
                         ),
                     )
+                    # A store from a parameter into a captured variable is not
+                    # evidence that the variable is the parameter itself.
+                    parameter = scope.context_slot_parameters.get(slot)
+                    if scope.scope_type == "FUNCTION_SCOPE" and parameter is not None:
+                        self.bytecode_parameter_names.setdefault(bytecode_address, {})[parameter] = name
 
     def _context_definition_offset(
         self, bytecode: V8BytecodeArray, slot: int, scope_address: int
@@ -290,44 +293,6 @@ class DecompilerContext:
                 continue
             return instruction.offset
         return None
-
-    def _infer_parameter_names(self) -> None:
-        storing = {
-            "StaCurrentContextSlot",
-            "StaCurrentScriptContextSlot",
-        }
-        for obj in self.objects:
-            if not isinstance(obj, V8BytecodeArray):
-                continue
-            instructions = [
-                Instruction.from_codeline(line) for line in obj.instructions
-            ]
-            lexical_slots = {
-                (self.context_flow.at(obj, store.offset).get("context", ())[:1], slot)
-                for load, store in zip(instructions, instructions[1:])
-                if load.mnemonic == "LdaTheHole"
-                and store.mnemonic in storing
-                and store.args
-                and (slot := self._bracket_index(store.args[0])) is not None
-            }
-            names: Dict[int, str] = {}
-            for load, store in zip(instructions, instructions[1:]):
-                if load.mnemonic != "Ldar" or not load.args:
-                    continue
-                parameter = load.args[0].strip()
-                if not parameter.startswith("a") or not parameter[1:].isdigit():
-                    continue
-                if store.mnemonic not in storing or not store.args:
-                    continue
-                slot = self._bracket_index(store.args[0])
-                chain = self.context_flow.at(obj, store.offset).get("context", ())
-                if slot is None or (chain[:1], slot) in lexical_slots:
-                    continue
-                name = self.context_slot_name(obj, slot, offset=store.offset)
-                if name and IDENT_RE.match(name):
-                    names[int(parameter[1:])] = name
-            if names:
-                self.bytecode_parameter_names[obj.address] = names
 
     def _infer_parameter_defaults(self) -> None:
         for obj in self.objects:
@@ -446,7 +411,7 @@ class DecompilerContext:
 
     def scope_slot_name(self, scope: V8ScopeInfo, slot: int) -> Optional[str]:
         binding = self.context_bindings.get((scope.address, slot))
-        return binding.name if binding is not None else self._scope_slot_name(scope, slot)
+        return binding.name if binding is not None else self.scope_local_name(scope, scope.context_slot_names.get(slot))
 
     def child_functions(self, bytecode: V8BytecodeArray) -> List[V8BytecodeArray]:
         return list(self.function_children.get(bytecode.address, ()))
@@ -489,27 +454,6 @@ class DecompilerContext:
 
     def format_value(self, raw: Any) -> str:
         return self._value_formatter.format(raw)
-
-    def scope_context_name(self, raw: Any, index: int = 0) -> Optional[str]:
-        if not isinstance(raw, V8Address):
-            return None
-        target = self.get_object(raw.address)
-        if not isinstance(target, V8ScopeInfo):
-            return None
-        if index < 0 or index >= len(target.context_slots):
-            return None
-        name = self.format_value(target.context_slots[index])
-        if name.startswith('"') and name.endswith('"'):
-            try:
-                return json.loads(name)
-            except json.JSONDecodeError:
-                return None
-        slot = target.context_slots[index]
-        if isinstance(slot, V8Address):
-            match = re.search(r"#([^>]+)", slot.desc)
-            if match:
-                return match.group(1)
-        return None
 
     def context_slot_name(
         self,
@@ -646,23 +590,22 @@ class DecompilerContext:
                 found[(binding.scope_address, binding.slot)] = binding
         return list(found.values())
 
-    def _scope_slot_name(self, scope: V8ScopeInfo, slot: int) -> Optional[str]:
-        raw = scope.context_slot_names.get(slot)
+    def scope_local_name(self, scope: V8ScopeInfo, raw: Any) -> Optional[str]:
         if raw is None:
             return None
         name = self.format_value(raw)
         if name.startswith('"') and name.endswith('"'):
             try:
-                value = json.loads(name)
+                name = json.loads(name)
             except json.JSONDecodeError:
                 return None
-            return (
-                value
-                if isinstance(value, str) and IDENT_RE.match(value)
-                else None
-            )
-        if isinstance(raw, V8Address):
+        elif isinstance(raw, V8Address):
             match = re.search(r"#([^>]+)", raw.desc)
             if match:
-                return match.group(1)
-        return name if IDENT_RE.match(name) else None
+                name = match.group(1)
+        if not IDENT_RE.fullmatch(name):
+            return None
+        # Captures and catch bindings must not shadow generated registers.
+        if name in RESERVED_WORDS or name in {"arguments", "ACCU", "HOLE"} or re.fullmatch(r"(?:arg|r)\d+", name):
+            return f"captured_{name}_{scope.address:x}"
+        return name

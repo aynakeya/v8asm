@@ -1,0 +1,9 @@
+{
+  "arch": "x64",
+  "area_start_offset": 4400,
+  "node_version": "18.20.8",
+  "payload_sha256": "f8d828f20bbb73357855274cb9a20147e22857a12159f14af77db50ed59404d3",
+  "tagged_size": 8,
+  "v8_version": "10.2.154.26-node.39",
+  "verified_references": 273
+}

@@ -7,6 +7,7 @@ from typing import Any, TYPE_CHECKING
 from .objects import (
     V8Address,
     V8ArrayBoilerplateDescription,
+    V8BigInt,
     V8BytecodeArray,
     V8FixedArray,
     V8HeapNumber,
@@ -44,6 +45,9 @@ class ValueFormatter:
                 return json.dumps(target.value)
             if isinstance(target, V8HeapNumber) and target.value is not None:
                 return self.format(target.value)
+            if isinstance(target, V8BigInt) and target.value is not None:
+                value = target.value
+                return f"{value}n" if value.bit_length() <= 64 else f"{value:#x}n"
             if isinstance(target, V8SharedFunctionInfo):
                 return self.context.get_function_name(target)
             if isinstance(target, V8ArrayBoilerplateDescription):
@@ -98,7 +102,7 @@ class ValueFormatter:
         if not text:
             return None
         inner = text[1:-1] if text.startswith("<") and text.endswith(">") else text
-        if inner in {"true", "false", "null", "undefined"}:
+        if inner in {"true", "false", "null", "undefined", "Symbol.iterator", "Symbol.asyncIterator"}:
             return inner
         normalized = "".join(
             character for character in inner.lower() if character.isalpha()

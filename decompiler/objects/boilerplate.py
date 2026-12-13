@@ -16,6 +16,11 @@ def _parse_inline_value(payload: str) -> Any:
     return payload
 
 
+class V8TemplateObjectDescription(V8HeapObject):
+    raw_strings: V8Address[V8FixedArray] | None = None
+    cooked_strings: V8Address[V8FixedArray] | None = None
+
+
 class V8ArrayBoilerplateDescription(V8HeapObject):
     def __init__(self, address: int, i_type: str, lines: list[str]):
         super().__init__(address, i_type, lines)
@@ -90,6 +95,7 @@ class V8ScopeInfo(V8HeapObject):
         self.context_slots: list[Any] = []
         self.context_slot_names: dict[int, Any] = {}
         self.context_slot_initialization: dict[int, bool] = {}
+        self.context_slot_parameters: dict[int, int | None] = {}
         self.outer_scope_info: Optional[V8Address] = None
 
     def parse(self):

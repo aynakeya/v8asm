@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Tuple
 
-from .common import _extract_indent, _find_block_end, is_live_after, is_stable_assignment_target
+from .cleanup import _is_property_read_expr, _is_pure_expression
+from .common import _extract_indent, is_live_after, is_stable_assignment_target
 
 
 def _format_accu_binary(left: str, op: str, right: str) -> str:
@@ -134,26 +135,6 @@ def _compact_accu_binary_exprs(lines: List[str]) -> List[str]:
                             i += 3
                             continue
 
-                if i + 4 < len(lines):
-                    s2 = lines[i + 2].strip()
-                    s3 = lines[i + 3].strip()
-                    s4 = lines[i + 4].strip()
-                    m_saved = re.match(r"^r\d+\s*=\s*" + re.escape(left) + r"$", s2)
-                    m_dest = re.match(r"^(r\d+)\s*=\s*ACCU$", s3)
-                    m_return = re.match(r"^return\s+\(ACCU\s*([+*])\s*(.+)\)$", s4)
-                    if m_saved and m_dest and m_return:
-                        dest = m_dest.group(1)
-                        dest_indent = _extract_indent(lines[i + 3])
-                        return_indent = _extract_indent(lines[i + 4])
-                        if dest == left and op == "+":
-                            out.append(f"{dest_indent}{dest} += {value}")
-                        else:
-                            out.append(f"{dest_indent}{dest} = {expr}")
-                        ret_op, ret_right = m_return.groups()
-                        out.append(f"{return_indent}return {_format_accu_binary(dest, ret_op, ret_right)}")
-                        i += 5
-                        continue
-
         out.append(lines[i])
         i += 1
     return out
@@ -271,125 +252,34 @@ def _compact_adjacent_binary_temp_registers(lines: List[str]) -> List[str]:
     return out
 
 
-def _compact_accu_compare_if(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 2 < len(lines):
-            s0 = lines[i].strip()
-            s1 = lines[i + 1].strip()
-            s2 = lines[i + 2].strip()
-            m0 = re.match(r"^ACCU = ([-+]?\d+)$", s0)
-            m1 = re.match(r"^ACCU = \((.+)\s*([><]=?|===|!==)\s*ACCU\)$", s1)
-            if m0 and m1 and s2 in {"if (truthy(ACCU)) {", "if (!(truthy(ACCU))) {"}:
-                end = _find_block_end(lines, i + 2)
-                if (end is None or is_live_after(lines, i + 3, "ACCU")
-                    or is_live_after(lines, end + 1, "ACCU")):
-                    out.append(lines[i])
-                    i += 1
-                    continue
-                indent = _extract_indent(lines[i + 2])
-                lhs, op = m1.group(1).strip(), m1.group(2)
-                condition = f"{lhs} {op} {m0.group(1)}"
-                if s2 == "if (!(truthy(ACCU))) {":
-                    condition = f"!({condition})"
-                out.append(f"{indent}if ({condition}) {{")
-                i += 3
-                continue
-        out.append(lines[i])
-        i += 1
+def compact_accu_comparisons(lines: List[str]) -> List[str]:
+    out = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        test = line.strip()
+        if not out or not test.startswith("ACCU = ("):
+            out.append(line)
+            continue
+        load = re.fullmatch(r"(\s*)ACCU = (.+)", out[-1])
+        if not load:
+            out.append(line)
+            continue
+        indent, value = load.groups()
+        comparison = re.fullmatch(r"ACCU = \(((?:r|arg)\d+(?:\.[\w$]+)?) (===|==|[<>]=?) ACCU\)", test)
+        nil = re.fullmatch(r"ACCU = \(ACCU (==|===) (null|undefined)\)", test)
+        if nil:
+            left, op, right = value, nil[1], nil[2]
+        elif comparison and (_is_pure_expression(value)
+                             or re.fullmatch(r"r\d+", comparison[1]) and _is_property_read_expr(value)):
+            # A getter can change a captured parameter before V8 loads the left operand.
+            left, op, right = comparison[1], comparison[2], value
+        else:
+            out.append(line)
+            continue
+        if op in {"==", "==="} and index < len(lines) and lines[index].strip() == "ACCU = !truthy(ACCU)":
+            op = "!" + op[1:]
+            index += 1
+        out[-1] = f"{indent}ACCU = ({left} {op} {right})"
     return out
-
-
-def _recover_accu_conditional_expr(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 8 < len(lines):
-            s = [lines[i + k].strip() for k in range(9)]
-            m_lhs = re.match(r"^ACCU = (.+)$", s[0])
-            m_rhs = re.match(r"^ACCU = (.+)$", s[1])
-            m_cmp = re.match(r"^ACCU = \((.+?)\s*(===|!==|==|!=|[<>]=?)\s*ACCU\)$", s[2])
-            m_then = re.match(r"^ACCU = (.+)$", s[4])
-            m_else = re.match(r"^ACCU = (.+)$", s[7])
-            if (
-                m_lhs
-                and m_rhs
-                and m_cmp
-                and m_then
-                and m_else
-                and s[3] in {"if (truthy(ACCU)) {", "if (!(truthy(ACCU))) {"}
-                and s[5] == "}"
-                and s[6] == "else {"
-                and s[8] == "}"
-            ):
-                lhs = m_cmp.group(1).strip()
-                op = m_cmp.group(2)
-                rhs = m_rhs.group(1).strip()
-                if lhs == m_lhs.group(1).strip():
-                    then_expr = m_then.group(1).strip()
-                    else_expr = m_else.group(1).strip()
-                    if s[3] == "if (!(truthy(ACCU))) {":
-                        then_expr, else_expr = else_expr, then_expr
-                    indent = _extract_indent(lines[i])
-                    out.append(f"{indent}ACCU = (({lhs} {op} {rhs}) ? {then_expr} : {else_expr})")
-                    i += 9
-                    continue
-        out.append(lines[i])
-        i += 1
-    return out
-
-
-def _recover_accu_conditional_return_expr(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 6 < len(lines):
-            s = [lines[i + k].strip() for k in range(7)]
-            cond = _truthy_condition_expr(s[0])
-            m_then = re.match(r"^ACCU\s*=\s*(.+)$", s[1])
-            m_else = re.match(r"^ACCU\s*=\s*(.+)$", s[4])
-            m_return = re.match(r"^return\s+\((.+?)\s*([+\-*/%])\s*(.+)\)$", s[6])
-            if (
-                cond
-                and m_then
-                and m_else
-                and m_return
-                and s[2] == "}"
-                and s[3] == "else {"
-                and s[5] == "}"
-            ):
-                then_expr = m_then.group(1).strip()
-                else_expr = m_else.group(1).strip()
-                left = m_return.group(1).strip()
-                op = m_return.group(2)
-                right = m_return.group(3).strip()
-                if (
-                    "ACCU" not in cond
-                    and "ACCU" not in then_expr
-                    and "ACCU" not in else_expr
-                    and (left == "ACCU" or right == "ACCU")
-                ):
-                    ternary = f"({cond} ? {then_expr} : {else_expr})"
-                    expr = _format_accu_binary(
-                        ternary if left == "ACCU" else left,
-                        op,
-                        ternary if right == "ACCU" else right,
-                    )
-                    indent = _extract_indent(lines[i + 6])
-                    out.append(f"{indent}return {expr}")
-                    i += 7
-                    continue
-        out.append(lines[i])
-        i += 1
-    return out
-
-
-def _truthy_condition_expr(line: str) -> Optional[str]:
-    positive = re.match(r"^if \(truthy\((.+)\)\) \{$", line)
-    if positive:
-        return positive.group(1).strip()
-    negative = re.match(r"^if \(!truthy\((.+)\)\) \{$", line)
-    if negative:
-        return f"!truthy({negative.group(1).strip()})"
-    return None

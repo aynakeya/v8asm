@@ -280,9 +280,20 @@ class DecompilerFileTests(unittest.TestCase):
             path.unlink(missing_ok=True)
 
         self.assertNotIn("goto offset_", output)
-        self.assertIn("if (truthy(context_slot[3])) {", output)
         self.assertIn("try {", output)
         self.assertIn("} catch (e) {", output)
+        observed = observe_javascript(output + """
+const context_slot = [];
+const events = [];
+Object.defineProperty(context_slot, 4, { set() { events.push("try"); throw 1; } });
+Object.defineProperty(context_slot, 5, { set() { events.push("caught"); } });
+context_slot[3] = false;
+bytecode_000000001000();
+context_slot[3] = true;
+bytecode_000000001000();
+globalThis.__semantic_result = events;
+""")
+        self.assertEqual(observed, {"status": "ok", "value": ["try", "caught"]})
 
     def test_try_catch_short_circuit_guard_preserves_alternate_suffix(self) -> None:
         dump = (
@@ -325,13 +336,22 @@ class DecompilerFileTests(unittest.TestCase):
             path.unlink(missing_ok=True)
 
         self.assertNotIn("goto offset_", output)
-        self.assertIn("if (truthy(context_slot[5]) || truthy(context_slot[2])) {", output)
-        self.assertIn("} else {", output)
+        self.assertIn("} catch (e) {", output)
+        self.assertIn("else {", output)
         observed = observe_javascript(output + """
-context_slot[7] = function () { "use strict"; globalThis.__semantic_result = this === undefined; };
+const events = [];
+let right = false;
+Object.defineProperty(context_slot, 2, { get() { events.push("right"); return right; } });
+Object.defineProperty(context_slot, 4, { set() { events.push("try"); } });
+context_slot[7] = function () { "use strict"; events.push(this === undefined); };
 bytecode_000000001000();
+right = true;
+bytecode_000000001000();
+context_slot[5] = true;
+bytecode_000000001000();
+globalThis.__semantic_result = events;
 """)
-        self.assertEqual(observed, {"status": "ok", "value": True})
+        self.assertEqual(observed, {"status": "ok", "value": ["right", True, "right", "try", "try"]})
 
     def test_jump_if_constant_branches_are_structured(self) -> None:
         dump = (
@@ -360,7 +380,7 @@ bytecode_000000001000();
             path.unlink(missing_ok=True)
 
         self.assertNotIn("goto offset_", output)
-        self.assertIn("if (truthy(context_slot[1])) {", output)
+        self.assertIn("if (context_slot[1]) {", output)
         self.assertIn("else {", output)
         self.assertIn("context_slot[2] = true", output)
         self.assertIn("context_slot[2] = false", output)

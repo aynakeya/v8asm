@@ -71,11 +71,37 @@ function destructuredCatch() {
   catch ({ code, message }) { result = [code, message, e]; }
   return result;
 }
+function recoverRead(fail, inspect, events) {
+  function read() {
+    if (fail) throw 21;
+    return 17;
+  }
+  try { return read(); }
+  catch (error) {
+    if (inspect) {
+      let captured = error;
+      const callback = () => captured;
+      events[events.length] = callback();
+    }
+    events[events.length] = "read-failed";
+  }
+  return "use-fallback";
+}
+function separateHandlers(events) {
+  let saved;
+  try { throw 23; } catch (r0) { saved = () => r0; }
+  try { throw 25; } catch { events[events.length] = saved(); }
+  return saved();
+}
 function run() {
   const events = [];
   const results = [completion(0, events), completion(1, events), completion(2, events)];
   try { completion(3, events); } catch (error) { results[3] = error; }
   results[4] = directReturn(events);
+  results[5] = recoverRead(false, true, events);
+  results[6] = recoverRead(true, true, events);
+  results[7] = recoverRead(true, false, events);
+  results[8] = separateHandlers(events);
   normalCompletion(events);
   return [results, events, loopCompletion(), nestedCompletion(), iteratorCompletion(0),
     iteratorCompletion(1), iteratorCompletion(2), iteratorCompletion(3), destructuredCatch()];

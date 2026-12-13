@@ -74,6 +74,27 @@ function runReferenceUpdate(mode) {
   return { first: items[0].amount, second: items[1].amount, reads, events };
 }
 
+function runLogicalAssignment(mode, input) {
+  const events = [];
+  // The captured name also tests separation from generated register names.
+  let r0 = input;
+  const holder = {
+    get selected() { events[events.length] = "did-get"; return r0; },
+    set selected(value) { events[events.length] = "did-set"; r0 = value; },
+  };
+  const key = {
+    toString() { events[events.length] = "coerce"; return "selected"; },
+  };
+  function receiver() { events[events.length] = "did-read"; return holder; }
+  function getKey() { events[events.length] = "did-key"; return key; }
+  function fallback() { events[events.length] = "rhs"; return 19; }
+  let result;
+  if (mode === 0) result = (receiver()[getKey()] &&= fallback());
+  if (mode === 1) result = (receiver()[getKey()] ||= fallback());
+  if (mode === 2) result = (receiver()[getKey()] ??= fallback());
+  return [r0, result, events];
+}
+
 globalThis.__semantic_result = {
   reads: runPropertyEffects(),
   defined: runPropertyDefault(3, false, false),
@@ -86,4 +107,9 @@ globalThis.__semantic_result = {
   compoundReference: runReferenceUpdate(1),
   savedReference: runReferenceUpdate(2),
   replacedReceiver: runReferenceUpdate(3),
+  logical: [
+    runLogicalAssignment(0, false), runLogicalAssignment(0, 4),
+    runLogicalAssignment(1, 0), runLogicalAssignment(1, "nonempty"),
+    runLogicalAssignment(2, null), runLogicalAssignment(2, 0),
+  ],
 };

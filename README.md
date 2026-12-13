@@ -26,8 +26,9 @@ uv run python -m disassembler input.jsc \
 uv run python -m decompiler /tmp/input.disasm.json > /tmp/input.decompiled.js
 ```
 
-snapshot 按 read-only checksum 匹配，不能只看文件名。版本、对象布局不兼容或缺少
-snapshot 中的字符串时，工具会报错或保留未解析引用，不会猜测内容。
+新版本按只读区校验和匹配快照。旧版 Node 18、20 缓存没有这个字段，需要指定
+[已校准的完整版本和匹配的 Node 可执行文件](note/python-disassembler.md#快照字符串恢复)。
+工具只读取其中的快照，不启动该程序。缺少布局证据的引用保留为未解析对象。
 
 ## 项目组成
 

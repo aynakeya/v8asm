@@ -4,7 +4,8 @@
 
 每组 `.js` 与 `.jsc` 保护一个可观察的语言行为。测试会将 `.jsc` 经 Python
 disassembler 和 decompiler 恢复，再分别在隔离的 Node `vm` 中执行源码与恢复代码，
-比较 `globalThis.__semantic_result` 或异常结果。副作用应写入结果中的事件列表，
+等待 `globalThis.__semantic_result`，比较序列化后的结果，区分布尔值和数字。
+源码必须成功给出结果；预期的报错在样例内捕获后写入结果。副作用应写入事件列表，
 不能只检查最终数值、输出行数或某个关键字。
 
 当前观察结果经 JSON 序列化，因此会丢失 undefined 属性、负零和非有限数值等区别。
@@ -17,28 +18,32 @@ JSON 自动保留这些信息。未知 opcode 的 WARNING 会直接使语义测�
 | --- | --- |
 | `arithmetic` | 算术表达式 |
 | `numeric-conversion` | Number/BigInt 前后置更新、转换 hint 与顺序、负零、非法 primitive、复合赋值的结果值 |
-| `numeric-literals` | HeapNumber、稠密/稀疏 double array、极小/极大有限数、正负 Infinity、负零、显式 undefined 与空洞、末尾/连续空洞、重复引用、多次创建的独立性 |
+| `numeric-literals` | HeapNumber、稠密/稀疏 double array、负零、非有限数、空洞与显式 undefined、独立实例，BigInt 的零、负数、多字整数和精确运算 |
 | `conversion-boundaries` | 字符串转换、一元加/取负的 Number/BigInt/Symbol 边界、负零、转换 hint 与副作用顺序、零参数构造调用 |
 | `iterable-spread` | 独立数组复制、稀疏数组物化、Set、Unicode 迭代、iterator/next/done/value getter 顺序与异常、无额外 IteratorClose |
 | `delete-property` | 严格/非严格删除，计算键与 Symbol、不可配置属性、原始值、null、Proxy 拒绝删除 |
 | `call-order` | 直接调用与提取方法后调用的 receiver、展开参数、显式调用自定义 call、参数与二元运算的 getter 读取顺序（V8 10.2、13.6） |
-| `property-effects` | getter 次数与顺序；解构默认值及抛错路径；嵌套属性的普通/复合赋值、临时值写回、计算期间更换接收对象 |
+| `property-effects` | getter 次数、解构默认值、抛错、接收对象重绑定、属性逻辑赋值中的计算键、类型转换次数和 setter 写回 |
+| `for-in` | 字符串、空值、继承与删除、嵌套循环、提前退出和最后一个键 |
+| `for-of` | 迭代器获取、next/return 抛错、关闭返回值检查、嵌套关闭顺序、循环后读取 |
+| `async-flow` | 并发、thenable、默认参数、拒绝捕获、finally 顺序、循环中跨 await 保存操作数 |
+| `generator-flow` | next/throw/return、yield* 委托结果身份、done 读取次数、生成器清理、同步和异步来源的 for-await-of |
 | `short-circuit` | 逻辑表达式与空值合并 |
 | `control-flow` | 混合 &&/|| 的全部 16 组真值路径、嵌套条件表达式、外层 else 归属、分支合流、赋值表达式与逻辑赋值的结果值、提前返回、for/while/do-while 的 continue/break 与嵌套循环、条件及更新段副作用次数 |
 | `optional-nullish` | 可选计算属性、getter、可选方法调用；空值跳过参数，0/false/空字符串不走 fallback |
 | `default-rest-spread` | 默认值只对 undefined 生效；rest/spread、receiver、实参数量；unmapped arguments 不与形参联动 |
 | `object-rest-spread` | 计算键转换、getter 次数/顺序、Symbol 保留与排除、函数命名、`__proto__` 自有属性、null prototype、null/undefined/字符串 spread |
 | `literal-effects` | 对象复制和计算键的顺序、绕过原型 setter 的自有属性定义、getter/setter 名称与描述符、方法与普通函数的可构造性区别、嵌套空数组的独立身份、空/非空及嵌套对象的 null prototype |
-| `literal-content` | 与寄存器同名的字符串、转义引号、美元符号和标识符前后缀；属性键、数组元素、返回值和调用参数保持原始内容 |
+| `literal-content` | 字符串与寄存器名的区分、单/双字节、NUL、代理码元；标签模板的转义、非法转义、调用点身份、冻结和 raw 属性描述符 |
 | `expression-statements` | 未使用的对象 spread、连续表达式和算术表达式仍执行副作用，语句边界不变成连续调用 |
 | `object-members` | 字符串/数字方法名、普通函数与方法的构造行为、计算键和 Symbol getter/setter、调用型键的辅助实现、重复成员与数据属性覆盖、方法与捕获变量同名 |
 | `closures`、`context-depth` | 闭包状态、同名绑定、context 层级 |
-| `context-lifetimes` | 独立 block/catch 环境、分支合流、循环 let 捕获及 break/continue、默认参数 body context、重复调用的独立状态 |
+| `context-lifetimes` | 独立 block/catch 环境、循环 let、形参与副本、闭包中的 this/arguments、跨调用隔离、哈希表存储的大型闭包 |
 | `lexical-initialization` | 闭包、寄存器与脚本级 TDZ、重复调用的独立状态、显式 undefined、typeof 未定义全局变量与 getter 异常 |
 | `try-catch`、`try-finally` | 异常与 return/throw/finally completion |
-| `exception-completions` | 纯 try/finally、返回与异常覆盖、循环跳转、嵌套及相邻 handler、catch 解构；自定义迭代器的空输入、continue、break、throw 与关闭顺序，循环变量的最终值 |
-| `class-members` | 基类构造器、实例/静态方法、getter/setter、类自身引用、严格模式 this、方法不可构造性、名称和属性描述符 |
-| `switch-routing` | 数字与同形字符串 case、共享分支、default、fallthrough、选中分支的副作用和 null/undefined 返回值 |
+| `exception-completions` | 纯 try/finally、返回与异常覆盖、循环跳转、嵌套及相邻 handler、无绑定 catch、解构、闭包捕获及异常后继续执行；迭代器关闭顺序和循环变量的最终值 |
+| `class-members` | 描述符、三级继承与 super、默认/显式构造器、new.target、非末尾展开、数字和计算方法名、私有字段隔离和品牌检查、静态初始化 |
+| `switch-routing` | 默认参数后的常量分派、数字与同形字符串、共享分支、default、fallthrough、分支副作用和 null/undefined 返回值 |
 
 ## 生成和运行
 
@@ -52,9 +57,8 @@ uv run python tests/generate_semantic_fixtures.py conversion-boundaries iterable
 uv run python -m unittest discover -s tests -p test_semantic_equivalence.py
 ```
 
-`object-rest-spread`、`lexical-initialization` 以及上述新增的
-`conversion-boundaries`、`numeric-literals`、`iterable-spread`、`context-lifetimes`、`control-flow`、`property-effects`、`literal-content`、`exception-completions`、`class-members`
-各有三份跨大版本 cache，均来自各自同一个 `.js` 文件：
+跨大版本样例在基准 cache 之外还有以下版本。各版本的文件列表以
+`manifest.json` 的 `runtimes` 为准；同名样例的缓存来自同一个 `.js` 文件。
 
 | Node | 实际 V8 | cache 文件后缀 |
 | --- | --- | --- |
@@ -69,9 +73,8 @@ runtime 配置的所有样例。记录源码/cache SHA-256、实际版本、平�
 旧 cache 尚未迁移生成记录时仍运行原有行为比较，不将清单中的配方冒充历史生成证据。
 跨版本执行命令、profile 生成和复现约定统一见[生成资产](generated-assets.md)。
 
-Node 20.20.2 的 `11.3.244.8-node.38` 包含上游数字版本之外的 root 回移；使用标准
-`11.3.244.8` 布局会将 iterator 的 `next` 错解为 `resolve`。本组新增 cache 的完整版本
-会选择从该 Node 官方源码生成的 root 布局，而不是硬编码 root 索引偏移。
+Node 18.20.8、20.20.2 的完整版本号会选择对应 Node 官方源码生成的 root 表。
+仅凭数字版 V8 可能把 `writable` 或 `next` 错解成其他字符串。
 `numeric-conversion`、`delete-property`、`expression-statements` 与 `object-members`
 以及 `switch-routing` 另有 Node 18.20.8 生成的 10.2 cache，覆盖
 新旧 opcode 形态，不需要为这类修改重新构建原生 V8。
@@ -123,13 +126,12 @@ null/undefined 异常；还覆盖普通、Wide、ExtraWide switch 表中的空�
 
 1. 随常用控制流规则改进，扩展分支合流、循环条件/更新段、提前返回及常见异常路径。
 2. 数组解构、嵌套/default 解构；对象复制继续覆盖 Proxy、不可枚举/继承属性及 getter 抛错。
-3. class：继承与 super、计算键、字段、私有成员及大型 dictionary template。
-4. 迭代器和 generator：next/return/throw、提前 break 时的 IteratorClose、yield*。
-5. async/await：Promise 完成和拒绝、异常/finally 顺序；需先让观察器等待异步完成。
-6. 带标签的多层 break/continue、动态及外部作用域。
+3. class：私有方法、匿名类、大型或重复属性的字典模板。
+4. 嵌套委托中自定义迭代结果的副作用、异步生成器中交错的请求。
+5. 带标签的多层 break/continue、动态及外部作用域。
 
 `tests/decomp_rounds/cases` 已有其中一些语法样本，但编译成功或输出无未知指令不等于
 语义等价。关键行为稳定后再加入对应大版本的缓存验证，不因每次小改动重建完整矩阵。
 
-完整应用组合另见 [Taskboard fixture](application-fixture.md)。它保留尚未支持的
-高级特性，按需输出失败报告；不把局部通过或预期失败当作完整应用等价。
+完整应用组合另见 [Taskboard fixture](application-fixture.md)。该验证使用匹配的
+运行时及快照，不把隔离子系统通过当作完整应用等价。

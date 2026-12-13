@@ -39,6 +39,11 @@ class V8HeapNumber(V8HeapObject):
         super().__init__(address, i_type, lines)
         self.value: float | None = None
 
+
+class V8BigInt(V8HeapObject):
+    value: int | None = None
+
+
 T = TypeVar('T')
 
 class V8Address(Generic[T]):

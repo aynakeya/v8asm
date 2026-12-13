@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from typing import List
 
-from .common import _extract_indent, _find_block_end, is_live_after
+from .calls import _matching_parenthesis
+from .common import _extract_indent, _find_block_end, is_live_after, uses_identifier
 
 
 def recover_nullish_assignments(lines: List[str]) -> List[str]:
@@ -190,61 +191,42 @@ def _match_accu_truthy_if(stripped: str, allow_wrapped_negation: bool) -> str | 
 
 
 def _format_truthy_if(indent: str, negation: str, expr: str) -> str:
+    if expr.startswith("(") and _matching_parenthesis(expr, 0) == len(expr) - 1:
+        return f"{indent}if (!{expr}) {{" if negation else f"{indent}if {expr} {{"
     return f"{indent}if ({negation}truthy({expr})) {{"
 
 
-def recover_or_fallback_returns(lines: List[str]) -> List[str]:
+def recover_branch_values(lines: List[str]) -> List[str]:
+    """Collapse only the value-producing branch. Stores still need the result in ACCU."""
     out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 4 < len(lines):
-            s = [lines[i + offset].strip() for offset in range(5)]
-            m_expr = re.match(r"^ACCU\s*=\s*(.+)$", s[0])
-            m_fallback = re.match(r"^ACCU\s*=\s*(.+)$", s[2])
-            if (
-                m_expr
-                and m_fallback
-                and s[1] == "if (!(truthy(ACCU))) {"
-                and s[3] == "}"
-                and s[4] == "return ACCU"
-            ):
-                expr = m_expr.group(1).strip()
-                fallback = m_fallback.group(1).strip()
-                if "ACCU" not in expr and "ACCU" not in fallback:
-                    indent = _extract_indent(lines[i + 4])
-                    out.append(f"{indent}return ({expr} || {fallback})")
-                    i += 5
-                    continue
-        out.append(lines[i])
-        i += 1
-    return out
-
-
-def recover_or_fallback_assignments(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 4 < len(lines):
-            s = [lines[i + offset].strip() for offset in range(5)]
-            m_expr = re.match(r"^ACCU\s*=\s*(.+)$", s[0])
-            m_fallback = re.match(r"^ACCU\s*=\s*(.+)$", s[2])
-            m_store = re.match(r"^(r\d+)\s*=\s*ACCU$", s[4])
-            if (
-                m_expr
-                and m_fallback
-                and m_store
-                and s[1] == "if (!(truthy(ACCU))) {"
-                and s[3] == "}"
-            ):
-                expr = m_expr.group(1).strip()
-                fallback = m_fallback.group(1).strip()
-                if "ACCU" not in expr and "ACCU" not in fallback:
-                    indent = _extract_indent(lines[i + 4])
-                    out.append(f"{indent}{m_store.group(1)} = ({expr} || {fallback})")
-                    i += 5
-                    continue
-        out.append(lines[i])
-        i += 1
+    for index, line in enumerate(lines):
+        out.append(line)
+        if line.strip() != "}" or len(out) < 4:
+            continue
+        if index + 1 < len(lines) and lines[index + 1].strip() == "else {":
+            continue
+        if len(out) >= 6 and out[-3].strip() == "else {" and out[-4].strip() == "}":
+            guard = re.fullmatch(r"(\s*)if \((.+)\) \{", out[-6])
+            then = re.fullmatch(r"ACCU = (.+)", out[-5].strip())
+            otherwise = re.fullmatch(r"ACCU = (.+)", out[-2].strip())
+            if guard and then and otherwise:
+                indent, condition = guard.groups()
+                if condition.startswith("truthy(") and _matching_parenthesis(condition, 6) == len(condition) - 1:
+                    condition = condition[7:-1]
+                out[-6:] = [f"{indent}ACCU = ({condition} ? {then[1]} : {otherwise[1]})"]
+                continue
+            if out[-5].strip() != "if (!(isNullish(ACCU))) {":
+                continue
+            operator, size = "??", 6
+        else:
+            negation = _match_accu_truthy_if(out[-3].strip(), allow_wrapped_negation=True)
+            if negation is None:
+                continue
+            operator, size = ("||" if negation else "&&"), 4
+        left = re.fullmatch(r"(\s*)ACCU = (.+)", out[-size])
+        right = re.fullmatch(r"ACCU = (.+)", out[-2].strip())
+        if left and right and not uses_identifier(right[1], "ACCU"):
+            out[-size:] = [f"{left[1]}ACCU = ({left[2]} {operator} {right[1]})"]
     return out
 
 
@@ -286,52 +268,77 @@ def combine_nested_truthy_ifs(lines: List[str]) -> List[str]:
     return out
 
 
-def drop_redundant_empty_else_truthy_guards(lines: List[str]) -> List[str]:
-    out: List[str] = []
-    i = 0
-    while i < len(lines):
-        if i + 5 < len(lines):
-            condition = _match_truthy_block_condition(lines[i].strip())
-            m_accu = re.match(r"^ACCU\s*=\s*(.+)$", lines[i + 3].strip())
-            goto_condition = _match_accu_truthy_goto(lines[i + 4].strip())
-            if (
-                condition is not None
-                and m_accu
-                and goto_condition is not None
-                and goto_condition[0] == condition[0]
-                and lines[i + 1].strip() == "}"
-                and lines[i + 2].strip() == "else {"
-                and lines[i + 5].strip() == "}"
-                and m_accu.group(1).strip() == condition[1]
-            ):
-                i += 6
+def _condition(expr: str, *, invert: bool = False) -> str:
+    if expr.startswith("!(") and _matching_parenthesis(expr, 1) == len(expr) - 1:
+        expr, invert = expr[2:-1], not invert
+    if expr.startswith("!truthy(") and _matching_parenthesis(expr, 7) == len(expr) - 1:
+        expr, invert = expr[1:], not invert
+    if expr.startswith("truthy(") and _matching_parenthesis(expr, 6) == len(expr) - 1:
+        expr = expr[7:-1]
+    if not invert:
+        return expr
+    # A relational comparison cannot be inverted by swapping < for >= (NaN).
+    equality = re.fullmatch(r"([\w$]+(?:\.[\w$]+)*) ([!=]==?) (null|undefined|\d+)", expr)
+    if equality:
+        left, op, right = equality.groups()
+        inverse = ("!" if op[0] == "=" else "=") + op[1:]
+        return f"{left} {inverse} {right}"
+    return f"!({expr})"
+
+
+def simplify_control_flow(lines: List[str]) -> List[str]:
+    """Run after destructuring has consumed its empty null guards."""
+    out = lines[:]
+    remove = set()
+    for index, line in enumerate(lines):
+        guard = re.fullmatch(r"(\s*)if \((.+)\) \{", line)
+        if not guard:
+            continue
+        indent, condition = guard.groups()
+        if index + 2 < len(lines) and lines[index + 1].strip() == "}":
+            if lines[index + 2].strip() == "else {":
+                out[index] = f"{indent}if ({_condition(condition, invert=True)}) {{"
+                remove.update((index + 1, index + 2))
                 continue
-        out.append(lines[i])
-        i += 1
-    return out
+        out[index] = f"{indent}if ({_condition(condition)}) {{"
 
+    for index, line in enumerate(lines):
+        label = re.fullmatch(r"(\s*)(loop_\d+):", line)
+        if not label or index + 1 >= len(lines) or lines[index + 1].strip() != "while (true) {":
+            continue
+        indent, name = label.groups()
+        start = index + 2
+        end = _find_block_end(lines, index + 1)
+        if end is None or end - start < 3:
+            continue
+        for guard_index in (start, end - 3):
+            guard = re.fullmatch(r"if \((.+)\) \{", lines[guard_index].strip())
+            if (not guard or lines[guard_index + 1].strip() != f"break {name}"
+                    or lines[guard_index + 2].strip() != "}"
+                    or lines[guard_index + 3].strip() == "else {"):
+                continue
+            condition = _condition(guard[1], invert=True)
+            jumps_to_header = any(item.strip() == f"continue {name}" for item in lines[start:end])
+            if guard_index == start:
+                out[index + 1] = f"{indent}while ({condition}) {{"
+                # A while-continue skips the last statement; a for-continue
+                # evaluates its update. Only lift it when those paths agree.
+                update = re.fullmatch(r"(?:\+\+|--)(r\d+)", lines[end - 1].strip())
+                if index and update and not jumps_to_header and uses_identifier(condition, update[1]):
+                    initial = lines[index - 1].strip()
+                    if re.fullmatch(rf"{update[1]} = [^;]+", initial):
+                        out[index + 1] = f"{indent}for ({initial}; {condition}; {update[0]}) {{"
+                        remove.update((index - 1, end - 1))
+            else:
+                if jumps_to_header:
+                    continue
+                out[index + 1] = f"{indent}do {{"
+                out[end] = f"{indent}}} while ({condition});"
+            remove.update(range(guard_index, guard_index + 3))
+            break
 
-def _match_truthy_block_condition(stripped: str) -> tuple[bool, str] | None:
-    positive = re.match(r"^if \(truthy\((.+)\)\) \{$", stripped)
-    if positive:
-        return False, positive.group(1).strip()
-    negative = re.match(r"^if \(!truthy\((.+)\)\) \{$", stripped)
-    if negative:
-        return True, negative.group(1).strip()
-    wrapped_negative = re.match(r"^if \(!\(truthy\((.+)\)\)\) \{$", stripped)
-    if wrapped_negative:
-        return True, wrapped_negative.group(1).strip()
-    return None
-
-
-def _match_accu_truthy_goto(stripped: str) -> tuple[bool, str] | None:
-    positive = re.match(r"^if \((?:truthy\(ACCU\)|ACCU)\) goto offset_\d+$", stripped)
-    if positive:
-        return False, "ACCU"
-    negative = re.match(r"^if \((?:!truthy\(ACCU\)|!ACCU)\) goto offset_\d+$", stripped)
-    if negative:
-        return True, "ACCU"
-    wrapped_negative = re.match(r"^if \(!\(truthy\(ACCU\)\)\) goto offset_\d+$", stripped)
-    if wrapped_negative:
-        return True, "ACCU"
-    return None
+    targets = {match[1] for i, line in enumerate(out) if i not in remove
+               and (match := re.fullmatch(r"\s*(?:break|continue) (loop_\d+)", line))}
+    return [line for i, line in enumerate(out) if i not in remove and (
+        not (label := re.fullmatch(r"\s*(loop_\d+):", line)) or label[1] in targets
+    )]

@@ -1,333 +1,132 @@
+"""Recognize Ignition's synchronous for-of protocol before removing handlers."""
+
 from __future__ import annotations
 
-import re
-from typing import List, Optional, Tuple
+from ..cfg import build_basic_blocks, is_loop_jump
+from ..instruction import Instruction
+from ..statements import LoopStatement
+from ..structurer import Structurer, render_structured
+from ..translator import InstructionTranslator
+from ..try_catch import _load_source, _match_finally_handler, _smi_value, _star_target
+from ..utils import parse_jump_target
 
-from .common import (
-    _compact_compound_assignments,
-    _drop_unused_reg_assignments,
-    _extract_indent,
-    _find_block_end,
-)
 
-def _parse_iter_setup(lines: List[str]) -> Optional[Tuple[int, int, str, str, str]]:
-    for i in range(len(lines) - 3):
-        s0 = lines[i].strip()
-        s1 = lines[i + 1].strip()
-        s2 = lines[i + 2].strip()
-        s3 = lines[i + 3].strip()
+def _jump(item: Instruction, kind: str, target: int) -> bool:
+    return item.mnemonic.removesuffix("Constant") == kind and parse_jump_target(item) == target
 
-        if not s0.startswith("ACCU = GetIterator(") or not s0.endswith(")"):
-            continue
-        source = s0[len("ACCU = GetIterator(") : -1]
-        m1 = re.match(r"^(r\d+) = (?:GetIterator\((.+)\)|ACCU)$", s1)
-        if not m1:
-            continue
-        iter_reg = m1.group(1)
-        if m1.group(2) is not None and m1.group(2) != source:
-            continue
-        m2 = re.match(rf"^ACCU = {re.escape(iter_reg)}\.next$", s2)
-        m3 = re.match(
-            rf"^(r\d+) = (?:{re.escape(iter_reg)}\.next|ACCU)$",
-            s3,
-        )
-        if not m2 or not m3:
-            continue
-        next_reg = m3.group(1)
-        return i, i + 3, source, iter_reg, next_reg
-    return None
 
-def _recover_for_of(lines: List[str]) -> List[str]:
-    setup = _parse_iter_setup(lines)
-    if not setup:
-        return lines
-    setup_start, setup_end, source, iter_reg, next_reg = setup
+def _iterator_close(translator, instructions, offsets, iterator, done) -> int | None:
+    # Only normal completion and rethrow have this tail. Returns and labeled
+    # exits use extra completion tokens and stay in the dispatch renderer.
+    loop, close = translator.bytecode.handler_entries
+    end, handler = offsets[loop.end], offsets[loop.handler]
+    close_start, close_end, close_handler = offsets[close.start], offsets[close.end], offsets[close.handler]
+    finalizer = _match_finally_handler(instructions, handler)
+    if not finalizer or handler - end != 4:
+        return None
+    result, token, pending, start = finalizer
+    normal, save_result, save_token, jump = instructions[end:handler]
+    if (_smi_value(normal) != -1 or _star_target(save_result) != result
+            or _star_target(save_token) != token or close_start != start + 3
+            or close_end != close_start + 7 or close_handler != close_end + 1):
+        return None
+    # Older versions save the pending message on both paths.
+    shared = _jump(jump, "Jump", instructions[handler + 3].offset)
+    if not shared and not _jump(jump, "Jump", instructions[start].offset):
+        return None
+    resume = close_handler + 6
+    suffix = resume + 7
+    if suffix >= len(instructions):
+        return None
+    target = instructions[resume].offset
+    flag, skip, save_context = instructions[start:close_start]
+    method, missing, save_method, call, valid, save_bad, throw = instructions[close_start:close_end]
+    if (_load_source(flag) != done or not _jump(skip, "JumpIfToBooleanTrue", target)
+            or save_context.mnemonic != "Mov" or save_context.args != ["<context>", f"r{close.data}"]
+            or translator.translate(method) != f"ACCU = {iterator}.return"
+            or not _jump(missing, "JumpIfUndefinedOrNull", target)
+            or call.mnemonic != "CallProperty0" or call.args[:2] != [_star_target(save_method), iterator]
+            or not _jump(valid, "JumpIfJSReceiver", target)
+            or translator.translate(throw) != f"ACCU = ThrowIteratorResultNotAnObject({_star_target(save_bad)})"
+            or not _jump(instructions[close_end], "Jump", target)):
+        return None
 
-    while_idx = None
-    while_end = None
-    for i in range(setup_end + 1, len(lines)):
-        if lines[i].strip() != "while (!(truthy(ACCU))) {":
-            continue
-        end = _find_block_end(lines, i)
-        if end is None:
-            continue
-        while_idx = i
-        while_end = end
-        break
-    if while_idx is None or while_end is None:
-        return lines
+    # IteratorClose must preserve a pending body exception if return() throws.
+    caught, zero, test, ignore, load_error, rethrow = instructions[close_handler:resume]
+    if (not _star_target(caught) or _star_target(caught) != _load_source(load_error) or _smi_value(zero) != 0
+            or test.mnemonic != "TestReferenceEqual" or test.args[0] != token
+            or not _jump(ignore, "JumpIfTrue", target) or rethrow.mnemonic != "ReThrow"):
+        return None
+    tail = instructions[resume:suffix]
+    if shared:
+        restore, message, zero, test, normal_exit, load_result, rethrow = tail
+    else:
+        zero, test, normal_exit, restore, message, load_result, rethrow = tail
+    if (_load_source(restore) != pending or message.mnemonic != "SetPendingMessage"
+            or _smi_value(zero) != 0 or test.mnemonic != "TestReferenceEqual" or test.args[0] != token
+            or not _jump(normal_exit, "JumpIfFalse", instructions[suffix].offset)
+            or _load_source(load_result) != result or rethrow.mnemonic != "ReThrow"):
+        return None
+    return suffix
 
-    body = lines[while_idx + 1 : while_end]
-    next_call = f"__v8_call({next_reg}, {iter_reg})"
-    next_call_a = f"ACCU = {next_call}"
-    next_call_b = re.compile(rf"^(r\d+) = {re.escape(next_call)}$")
-    result_reg = None
-    for body_index, line in enumerate(body):
-        s = line.strip()
-        if next_call_a == s:
-            if body_index + 1 < len(body):
-                store = re.match(r"^(r\d+) = ACCU$", body[body_index + 1].strip())
-                if store:
-                    result_reg = store.group(1)
-                    break
-            continue
-        m = next_call_b.match(s)
-        if m:
-            result_reg = m.group(1)
-            break
-    if not result_reg:
-        return lines
 
-    flag_reg = None
-    for line in body:
-        m_flag = re.match(r"^(r\d+) = true$", line.strip())
-        if m_flag:
-            flag_reg = m_flag.group(1)
-            break
+def render_for_of(translator: InstructionTranslator, instructions: list[Instruction]) -> list[str] | None:
+    entries = translator.bytecode.handler_entries
+    if len(entries) != 2 or any(item.mnemonic.startswith("SwitchOn") for item in instructions):
+        return None
+    loop, close = entries
+    offsets = {item.offset: i for i, item in enumerate(instructions)}
+    boundaries = (loop.start, loop.end, loop.handler, close.start, close.end, close.handler)
+    if not all(offset in offsets for offset in boundaries):
+        return None
+    start, end = offsets[loop.start], offsets[loop.end]
+    if end - start < 13 or not is_loop_jump(instructions[end - 1].mnemonic):
+        return None
+    backedge = instructions[end - 1]
+    if parse_jump_target(backedge) != loop.start:
+        return None
+    begin = next((i for i in range(start - 1, -1, -1) if instructions[i].mnemonic == "GetIterator"), None)
+    if begin is None:
+        return None
+    setup = instructions[begin + 1:start]
+    if len(setup) >= 3 and _jump(setup[0], "JumpIfJSReceiver", setup[2].offset):
+        if setup[1].mnemonic != "CallRuntime" or setup[1].args[:1] != ["[ThrowSymbolIteratorInvalid]"]:
+            return None
+        setup = setup[2:]
+    if len(setup) not in (6, 8):
+        return None
+    iterator, method, done = (_star_target(setup[i]) for i in (0, 2, 4))
+    if (not iterator or not method or not done or translator.translate(setup[1]) != f"ACCU = {iterator}.next"
+            or setup[3].mnemonic != "LdaFalse" or setup[-1].mnemonic != "Mov"
+            or setup[-1].args != ["<context>", f"r{loop.data}"]):
+        return None
+    if len(setup) == 8 and (setup[5].mnemonic != "LdaTheHole" or not _star_target(setup[6])):
+        return None
 
-    inner_if_start = None
-    inner_if_end = None
-    for idx in range(while_idx + 1, while_end):
-        if lines[idx].strip() == "if (!(truthy(ACCU))) {":
-            end = _find_block_end(lines, idx)
-            if end is None or end > while_end:
-                continue
-            inner_if_start = idx
-            inner_if_end = end
-            break
-    if inner_if_start is None or inner_if_end is None:
-        return lines
+    head = instructions[start:start + 12]
+    value = _star_target(head[3])
+    if (not value or head[0].mnemonic != "LdaTrue" or _star_target(head[1]) != done
+            or head[2].mnemonic != "CallProperty0" or head[2].args[:2] != [method, iterator]
+            or not _jump(head[4], "JumpIfJSReceiver", head[6].offset)
+            or translator.translate(head[5]) != f"ACCU = ThrowIteratorResultNotAnObject({value})"
+            or translator.translate(head[6]) != f"ACCU = {value}.done"
+            or not _jump(head[7], "JumpIfToBooleanTrue", loop.end)
+            or translator.translate(head[8]) != f"ACCU = {value}.value"
+            or _star_target(head[9]) != value or head[10].mnemonic != "LdaFalse"
+            or _star_target(head[11]) != done):
+        return None
 
-    inner_body = lines[inner_if_start + 1 : inner_if_end]
-    loop_var = None
-    assign_re = re.compile(rf"^(r\d+) = {re.escape(result_reg)}$")
-    for line in inner_body:
-        m = assign_re.match(line.strip())
-        if m:
-            loop_var = m.group(1)
-            break
-    if not loop_var:
-        loop_var = "item"
+    suffix = _iterator_close(translator, instructions, offsets, iterator, done)
+    if suffix is None:
+        return None
+    prefix, body, after = instructions[:begin], instructions[start + 12:end], instructions[suffix:]
+    for region, exits in ((prefix, set()), (body, {loop.start, loop.end}), (after, set())):
+        allowed = {item.offset for item in region} | exits
+        if any((dest := parse_jump_target(item)) is not None and dest not in allowed for item in region):
+            return None
 
-    filtered: List[str] = []
-    for line in inner_body:
-        s = line.strip()
-        if s in {"ACCU = false", "ACCU = true"}:
-            continue
-        if s == f"{loop_var} = {result_reg}":
-            continue
-        if s in {f"r6 = false", f"r6 = true"}:
-            continue
-        if s == f"ACCU = {result_reg}.value":
-            s = f"ACCU = {loop_var}"
-        elif s == f"{result_reg} = {result_reg}.value":
-            continue
-        elif s == f"{loop_var} = {result_reg}":
-            continue
-        if f"{result_reg}.value" in s:
-            s = re.sub(rf"\b{re.escape(result_reg)}\.value\b", loop_var, s)
-        if s.startswith(f"{loop_var} ="):
-            continue
-        m_noop = re.match(r"^(r\d+) = \1$", s)
-        if m_noop:
-            continue
-        filtered.append(s)
-    filtered = _compact_compound_assignments(filtered)
-    filtered = _drop_unused_reg_assignments(filtered)
-
-    loop_var_name = "item"
-    body_text = "\n".join(filtered)
-    if re.search(r"\bitem\b", body_text):
-        loop_var_name = "item1"
-    if loop_var_name != loop_var:
-        filtered = [
-            re.sub(rf"\b{re.escape(loop_var)}\b", loop_var_name, stmt) for stmt in filtered
-        ]
-
-    if result_reg != loop_var_name:
-        needs_alias = any(re.search(rf"\b{re.escape(result_reg)}\b", stmt) for stmt in filtered)
-        if needs_alias:
-            filtered.insert(0, f"{result_reg} = {loop_var_name}")
-
-    while_indent = _extract_indent(lines[while_idx])
-    body_indent = while_indent + "  "
-    replacement = [f"{while_indent}for (const {loop_var_name} of {source}) {{"]
-    for stmt in filtered:
-        replacement.append(f"{body_indent}{stmt}")
-    replacement.append(f"{while_indent}}}")
-
-    out: List[str] = []
-    skip_ranges: List[Tuple[int, int]] = []
-    if flag_reg:
-        for idx in range(while_end + 1, len(lines) - 1):
-            if lines[idx].strip() != f"ACCU = {flag_reg}":
-                continue
-            if lines[idx + 1].strip() != "if (!(truthy(ACCU))) {":
-                continue
-            end = _find_block_end(lines, idx + 1)
-            if end is None:
-                continue
-            block_text = "\n".join(lines[idx + 1 : end + 1])
-            if f"{iter_reg}.return" not in block_text:
-                continue
-            start = idx
-            if idx >= 4:
-                p0 = lines[idx - 4].strip()
-                p1 = lines[idx - 3].strip()
-                p2 = lines[idx - 2].strip()
-                p3 = lines[idx - 1].strip()
-                if (
-                    p0 == "ACCU = -1"
-                    and re.match(r"^r\d+ = -1$", p1)
-                    and re.match(r"^r\d+ = -1$", p2)
-                    and p3.startswith("// goto offset_")
-                ):
-                    start = idx - 4
-            skip_ranges.append((start, end))
-            break
-
-    def in_skip_ranges(i: int) -> bool:
-        for a, b in skip_ranges:
-            if a <= i <= b:
-                return True
-        return False
-
-    for idx, line in enumerate(lines):
-        if in_skip_ranges(idx):
-            continue
-        if setup_start <= idx <= setup_end:
-            continue
-        if idx == while_idx:
-            out.extend(replacement)
-            continue
-        if while_idx < idx <= while_end:
-            continue
-        out.append(line)
-    return out
-
-def _strip_for_of_state_initializers(lines: List[str]) -> List[str]:
-    remove: set[int] = set()
-    for i, line in enumerate(lines):
-        if not line.strip().startswith("for ("):
-            continue
-
-        j = i - 1
-        if j >= 0 and re.match(r"^\s*r\d+\s*=\s*context$", lines[j]):
-            remove.add(j)
-            j -= 1
-
-        while j >= 0:
-            s_cur = lines[j].strip()
-            if re.match(r"^r\d+\s*=\s*(?:true|false|HOLE)$", s_cur):
-                remove.add(j)
-                j -= 1
-                continue
-            break
-
-        while j - 1 >= 0:
-            s_prev = lines[j - 1].strip()
-            s_cur = lines[j].strip()
-            if s_prev == "ACCU = HOLE" and re.match(r"^r\d+\s*=\s*HOLE$", s_cur):
-                remove.update({j - 1, j})
-                j -= 2
-                continue
-            if s_prev == "ACCU = false" and re.match(r"^r\d+\s*=\s*false$", s_cur):
-                remove.update({j - 1, j})
-                j -= 2
-                continue
-            break
-
-    return [line for idx, line in enumerate(lines) if idx not in remove]
-
-def _accu_used_before_reassign_or_block_end(lines: List[str], start: int, end: int) -> bool:
-    for idx in range(start, min(end + 1, len(lines))):
-        stripped = lines[idx].strip()
-        if re.match(r"^ACCU\s*=", stripped):
-            return False
-        if re.search(r"\bACCU\b", stripped):
-            return True
-    return False
-
-def _reg_used_before_reassign_or_block_end(
-    lines: List[str], reg: str, start: int, end: int
-) -> bool:
-    for idx in range(start, min(end + 1, len(lines))):
-        stripped = lines[idx].strip()
-        if re.match(rf"^{re.escape(reg)}\s*=", stripped):
-            return False
-        if re.search(rf"\b{re.escape(reg)}\b", stripped):
-            return True
-    return False
-
-def _strip_for_of_recovery_noise(lines: List[str]) -> List[str]:
-    remove: set[int] = set()
-    active_loops: List[Tuple[int, str]] = []
-
-    for idx, line in enumerate(lines):
-        active_loops = [(end, var) for end, var in active_loops if idx <= end]
-        stripped = line.strip()
-
-        m_for = re.match(r"^for \(const ([A-Za-z_$][A-Za-z0-9_$]*) of .+\) \{$", stripped)
-        if m_for:
-            end = _find_block_end(lines, idx)
-            if end is not None:
-                active_loops.append((end, m_for.group(1)))
-            continue
-
-        if not active_loops:
-            continue
-
-        loop_end = min(end for end, _var in active_loops)
-        loop_vars = {var for _end, var in active_loops}
-
-        m_accu = re.match(r"^ACCU\s*=\s*(.+)$", stripped)
-        if m_accu and m_accu.group(1).strip() in loop_vars:
-            if not _accu_used_before_reassign_or_block_end(lines, idx + 1, loop_end):
-                remove.add(idx)
-            continue
-
-        m_bool = re.match(r"^(r\d+)\s*=\s*(?:true|false)$", stripped)
-        if m_bool and not _reg_used_before_reassign_or_block_end(
-            lines, m_bool.group(1), idx + 1, loop_end
-        ):
-            remove.add(idx)
-
-    return [line for idx, line in enumerate(lines) if idx not in remove]
-
-def _avoid_for_of_loop_var_source_collision(lines: List[str]) -> List[str]:
-    out = lines[:]
-    idx = 0
-    while idx < len(out):
-        stripped = out[idx].strip()
-        m_for = re.match(
-            r"^(for \(const )([A-Za-z_$][A-Za-z0-9_$]*)( of (.+)\) \{)$", stripped
-        )
-        if not m_for:
-            idx += 1
-            continue
-
-        var = m_for.group(2)
-        source = m_for.group(4)
-        if not re.search(rf"\b{re.escape(var)}\b", source):
-            idx += 1
-            continue
-
-        end = _find_block_end(out, idx)
-        if end is None:
-            idx += 1
-            continue
-
-        suffix = 1
-        new_var = f"{var}{suffix}"
-        block_text = "\n".join(out[idx : end + 1])
-        while re.search(rf"\b{re.escape(new_var)}\b", block_text):
-            suffix += 1
-            new_var = f"{var}{suffix}"
-
-        indent = _extract_indent(out[idx])
-        out[idx] = f"{indent}{m_for.group(1)}{new_var}{m_for.group(3)}"
-        for body_idx in range(idx + 1, end):
-            out[body_idx] = re.sub(rf"\b{re.escape(var)}\b", new_var, out[body_idx])
-
-        idx = end + 1
-    return out
+    blocks = build_basic_blocks(body, {loop.end})
+    statements = Structurer(translator, blocks).loop_body(loop.start, body[0].offset, loop.end, backedge.offset)
+    source = translator._reg_name(instructions[begin].args[0])
+    statement = LoopStatement(f"for ({value} of {source})", statements, f"loop_{loop.start}")
+    return [*render_structured(translator, prefix), *statement.render(1), *render_structured(translator, after)]

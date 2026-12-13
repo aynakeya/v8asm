@@ -9,6 +9,20 @@ class ParseError(ValueError):
     pass
 
 
+def js_string_length(value: str) -> int:
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def string_encoding(map_name: str | None) -> tuple[int, str] | None:
+    # Older versions call the two-byte maps simply StringMap/InternalizedStringMap.
+    name = (map_name or "").replace("_", "").lower().removeprefix("shared").removeprefix("seq")
+    if name in {"onebytestringmap", "onebyteinternalizedstringmap", "internalizedonebytestringmap"}:
+        return 1, "latin-1"
+    if name in {"stringmap", "internalizedstringmap", "twobytestringmap", "internalizedtwobytestringmap"}:
+        return 2, "utf-16-le"
+    return None
+
+
 @dataclass(frozen=True)
 class Reference:
     kind: str
@@ -41,6 +55,20 @@ class SerializedObject:
             data[chunk.object_offset:end] = chunk.data
             present[chunk.object_offset:end] = b"\x01" * len(chunk.data)
         return bytes(data), bytes(present)
+
+    def string_value(self, map_name: str | None, tagged_size: int) -> str | None:
+        encoding = string_encoding(map_name)
+        if encoding is None:
+            return None
+        width, codec = encoding
+        data, present = self.image()
+        header = tagged_size + 8
+        length = int.from_bytes(data[header - 4:header], "little")
+        end = header + length * width
+        allocated = (end + tagged_size - 1) & -tagged_size
+        if length > 16 * 1024 * 1024 or allocated != self.size or not all(present[tagged_size:end]):
+            return None
+        return data[header:end].decode(codec, "surrogatepass")
 
 
 class Reader:
@@ -108,12 +136,15 @@ class ObjectStreamParser:
                     f"got 0x{tag:02x}"
                 )
             self._object(tag)
+        self._check_end()
+        return self.objects
+
+    def _check_end(self) -> None:
         while self.reader.position < len(self.reader.data):
             if self.reader.byte() != self.tags["Nop"]:
                 raise ParseError("non-padding data follows the serializer terminator")
         if self.pending_forward_ref_count:
             raise ParseError("serializer payload has unresolved forward references")
-        return self.objects
 
     def _object(self, space: int) -> SerializedObject:
         start = self.reader.position - 1
@@ -121,11 +152,14 @@ class ObjectStreamParser:
         size = size_in_tagged * self.tagged_size
         if size < self.tagged_size or size > 512 * 1024 * 1024:
             raise ParseError(f"implausible serialized object size {size}")
-        obj = SerializedObject(len(self.objects), space, size, start)
-        self.objects.append(obj)
-
+        # V8 allocates a nested map before assigning its owner's backref.
         _, map_reference = self._reference(self.reader.byte(), None, 0)
-        obj.map_reference = map_reference
+        obj = SerializedObject(len(self.objects), space, size, start, map_reference)
+        self.objects.append(obj)
+        self._read_body(obj, size_in_tagged)
+        return obj
+
+    def _read_body(self, obj: SerializedObject, size_in_tagged: int) -> None:
         current = 1
         while current < size_in_tagged:
             tag = self.reader.byte()
@@ -140,7 +174,6 @@ class ObjectStreamParser:
                 f"object {obj.index} ended at slot {current}, "
                 f"expected {size_in_tagged}"
             )
-        return obj
 
     def _reference(
         self, tag: int, obj: SerializedObject | None, slot: int

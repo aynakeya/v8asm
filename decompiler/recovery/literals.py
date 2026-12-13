@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .calls import _rewrite_call_expr
-from .common import _extract_indent, code_tokens, is_live_after, uses_identifier
+from .common import FUNCTION_HEADER, METHOD_PREFIX, _extract_indent, code_tokens, is_live_after, uses_identifier
 from .objects import _normalize_key, _parse_object_literal, _render_field, _split_top_level
 
 
@@ -27,7 +27,7 @@ def recover_object_literals(
     functions: dict[str, tuple[str, list[str]]] = {}
     for function in nested:
         parts = function.splitlines()
-        header = re.fullmatch(r"function ([\w$]+)\((.*)\) \{", parts[0])
+        header = FUNCTION_HEADER.fullmatch(parts[0])
         if header:
             functions[header[1]] = (header[2], parts[1:-1])
 
@@ -47,13 +47,14 @@ def recover_object_literals(
         if name not in eligible or function_kinds.get(name) != kind:
             return None
         params, body = functions[name]
-        prefix = {"GetterFunction": "get ", "SetterFunction": "set ", "ConciseMethod": ""}[kind]
+        prefix = METHOD_PREFIX.get(kind, "get " if kind == "GetterFunction" else "set ")
         content = [line for line in body if not line.strip().startswith(("// Bytecode ", "// Captures:"))]
         consumed.add(name)
         return "\n".join([f"{prefix}{key}({params}) {{", *content, "}"])
 
     def data_field(key: str, value: str, set_name: bool = False) -> str | None:
-        concise = method(value, key, "ConciseMethod")
+        kind = function_kinds.get(value)
+        concise = method(value, key, kind) if kind in METHOD_PREFIX else None
         if concise is not None:
             return concise
         if set_name:
@@ -191,6 +192,6 @@ def recover_object_literals(
         output.extend(_render_object(prefix, fields, indent))
         index = cursor
     remaining = [text for text in nested if not (
-        (header := re.match(r"function ([\w$]+)\(", text)) and header[1] in consumed
+        (header := FUNCTION_HEADER.match(text)) and header[1] in consumed
     )]
     return output, remaining

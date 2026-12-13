@@ -1,6 +1,7 @@
-function route(kind) {
+function route(kind, items = []) {
   switch (kind) {
-    case "add": return 1;
+    case "new-item":
+    case "add": return items.length + 1;
     case "done": return 2;
     case "list": return 3;
     default: return 4;
@@ -32,13 +33,13 @@ function assignRoute(input, events) {
 }
 function run() {
   const results = [];
-  const inputs = ["add", "done", "list", "other", 1, null];
+  const inputs = ["add", "new-item", "done", "list", "other", 1, null];
   for (let index = 0; index < inputs.length; index++) {
     results[index] = [route(inputs[index]), fallthrough(inputs[index])];
   }
   const events = [];
   const selected = [assignRoute(1, events), assignRoute("1", events),
     assignRoute("alias", events), assignRoute({}, events)];
-  return [results, selected, events];
+  return [results, selected, events, route("new-item", [1, 2])];
 }
 globalThis.__semantic_result = run();

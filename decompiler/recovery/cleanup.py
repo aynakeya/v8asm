@@ -250,7 +250,7 @@ def _is_property_read_expr(expr: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]+\])+", expr))
 
 
-def _drop_duplicate_expr_before_assignment(lines: List[str]) -> List[str]:
+def _drop_unused_accu_stores(lines: List[str]) -> List[str]:
     out: List[str] = []
     accu_unused = not any(
         uses_identifier(re.sub(r"^\s*ACCU\s*=(?!=)", "", line), "ACCU")
@@ -258,6 +258,15 @@ def _drop_duplicate_expr_before_assignment(lines: List[str]) -> List[str]:
     )
     i = 0
     while i < len(lines):
+        if accu_unused:
+            store = re.fullmatch(r"(\s*)ACCU = (.+)", lines[i])
+            if store and _is_pure_expression(store[2]):
+                i += 1
+                continue
+            if store and re.fullmatch(r"(?:\+\+|--)r\d+", store[2]):
+                out.append(f"{store[1]}{store[2]}")
+                i += 1
+                continue
         if i + 1 < len(lines):
             expr = lines[i].strip()
             next_line = lines[i + 1].strip()
@@ -268,7 +277,7 @@ def _drop_duplicate_expr_before_assignment(lines: List[str]) -> List[str]:
                 and m_reg_dup
                 and _is_pure_expression(m_accu.group(1).strip())
                 and m_accu.group(1).strip() == m_reg_dup.group(1).strip()
-                and (accu_unused or not is_live_after(lines, i + 2, "ACCU"))
+                and not is_live_after(lines, i + 2, "ACCU")
             ):
                 i += 1
                 continue
@@ -376,43 +385,6 @@ def _drop_unused_pure_accu_loads(lines: List[str]) -> List[str]:
             keep[idx] = False
 
     return [line for idx, line in enumerate(lines) if keep[idx]]
-
-
-def _name_async_reject_handler_exceptions(lines: List[str]) -> List[str]:
-    out = lines[:]
-    for idx, line in enumerate(out):
-        stripped = line.strip()
-        match = re.match(r"^(r\d+)\s*=\s*ACCU$", stripped)
-        if not match:
-            continue
-        target_reg = match.group(1)
-        pending_idx = _next_significant_index(out, idx + 1)
-        if pending_idx is None or out[pending_idx].strip() != "// SetPendingMessage":
-            continue
-        if not _async_reject_uses_reg(out, pending_idx + 1, target_reg):
-            continue
-        indent = _extract_indent(line)
-        out[idx] = f"{indent}{target_reg} = async_reject_exception"
-    return out
-
-
-def _next_significant_index(lines: List[str], start: int) -> int | None:
-    for idx in range(start, len(lines)):
-        if lines[idx].strip():
-            return idx
-    return None
-
-
-def _async_reject_uses_reg(lines: List[str], start: int, reg: str) -> bool:
-    for idx in range(start, min(len(lines), start + 6)):
-        stripped = lines[idx].strip()
-        if re.match(r"^ACCU\s*=", stripped):
-            return False
-        if stripped.startswith("return _AsyncFunctionReject(") and re.search(
-            rf"\b{re.escape(reg)}\b", stripped
-        ):
-            return True
-    return False
 
 
 def _drop_unused_pure_reg_assignments(lines: List[str]) -> List[str]:

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import mmap
 from pathlib import Path
 
 from .cache import CacheHeader, parse_header
 from .model import BytecodeArray, FunctionInfo, Instruction, ParsedDisassembly
 from .profiles import Opcode, Profile, ProfileSet, load_profiles
-from .serializer import ObjectStreamParser, ParseError, Reference, SerializedObject
+from .serializer import ObjectStreamParser, ParseError, Reference, SerializedObject, js_string_length
 from .snapshot import ReadOnlySnapshot
 
 def _operand_size(kind: str, scale: int, profiles: ProfileSet) -> int:
@@ -189,6 +190,7 @@ def _array_metadata(
     int,
     int,
     int,
+    int | None,
     tuple[int | Reference, ...],
     bytes,
     bytes,
@@ -202,6 +204,13 @@ def _array_metadata(
 
     frame_size = _read_i32(image, present, fields_start)
     if frame_size is None or frame_size < 0 or frame_size % 8:
+        return None
+    incoming = _read_i32(image, present, fields_start + layout.incoming_register_offset_from_frame)
+    if incoming is None:
+        return None
+    # V8 encodes no incoming register as zero, not the operand for r0.
+    register = profile.register_file_start - incoming if incoming else None
+    if register is not None and not 0 <= register < frame_size // 8:
         return None
     if layout.parameter_encoding == "count_u16":
         parameter_offset = fields_start + 4
@@ -234,6 +243,7 @@ def _array_metadata(
         parameter_count,
         frame_size // 8,
         frame_size,
+        register,
         _fixed_array_values(constant_reference, objects, tagged_size),
         _byte_array_data(handler_reference, objects, tagged_size),
         _byte_array_data(source_reference, objects, tagged_size),
@@ -294,6 +304,7 @@ def find_bytecode_arrays(
                     parameter_count,
                     register_count,
                     frame_size,
+                    incoming_register,
                     constant_pool,
                     handler_data,
                     source_position_data,
@@ -316,6 +327,7 @@ def find_bytecode_arrays(
                         parameter_count=parameter_count,
                         register_count=register_count,
                         frame_size=frame_size,
+                        incoming_register=incoming_register,
                         constant_pool=constant_pool,
                         handler_table_size=len(handler_data),
                         handler_entries=_handler_entries(handler_data, profile),
@@ -363,7 +375,7 @@ def _operand_arguments(
             )
             values.append(f"[{name}]")
         elif kind == "NativeContextIndex":
-            values.append(f"[{value}]")
+            values.append(f"[{profile.native_context_calls.get(value, value)}]")
         elif kind in {"Reg", "RegOut", "RegInOut"}:
             values.append(_register_name(value, profile))
         elif kind in {"RegPair", "RegOutPair", "RegOutTriple"}:
@@ -402,39 +414,13 @@ def _decode_string(
     profile: Profile,
     tagged_size: int,
 ) -> str | None:
-    map_type = _map_type(obj, profile)
-    if map_type is None or not map_type.endswith("stringmap"):
-        return None
-    image, present = obj.image()
-    header_size = tagged_size + 8
-    if header_size > obj.size or not all(present[tagged_size:header_size]):
-        return None
-    length = int.from_bytes(image[tagged_size + 4 : header_size], "little")
-    if length > 16 * 1024 * 1024:
-        return None
-
-    candidates: list[tuple[int, str]] = []
-    for width, encoding in ((1, "latin-1"), (2, "utf-16-le")):
-        end = header_size + length * width
-        allocated_size = (end + tagged_size - 1) & ~(tagged_size - 1)
-        if allocated_size != obj.size or end > obj.size or not all(present[header_size:end]):
-            continue
-        if any(image[end:obj.size]):
-            continue
-        try:
-            value = image[header_size:end].decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        score = sum(character.isprintable() or character in "\t\r\n" for character in value)
-        candidates.append((score, value))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: (item[0], -len(item[1])))[1]
+    return obj.string_value(_map_name(obj, profile), tagged_size)
 
 
 def _profile_string(
     reference: Reference,
     profile: Profile,
+    tagged_size: int,
     snapshot: ReadOnlySnapshot | None,
 ) -> str | None:
     if reference.kind == "root" and reference.values:
@@ -442,10 +428,10 @@ def _profile_string(
     if reference.kind == "read_only" and len(reference.values) == 2:
         page, offset = reference.values
         if snapshot is not None:
-            value = snapshot.string_at(page, offset)
-            if value is not None:
-                return value
-        if page == 0:
+            return snapshot.string_at(page, offset)
+        # static-roots.h offsets require pointer compression. In uncompressed
+        # heaps the same byte offset can point at an unrelated string.
+        if tagged_size == 4 and page == 0:
             return profile.read_only_strings.get(offset)
     return None
 
@@ -481,7 +467,7 @@ def _reference_string(
     target = _target_object(reference, objects)
     if target is not None:
         return _decode_string(target, profile, tagged_size)
-    return _profile_string(reference, profile, snapshot)
+    return _profile_string(reference, profile, tagged_size, snapshot)
 
 
 def _scope_function_name(
@@ -611,7 +597,7 @@ def _format_reference(
         function = functions.get(target.index) if functions is not None else None
         map_type = _map_type(target, profile)
         if string is not None:
-            description = f"<String[{len(string)}]>"
+            description = f"<String[{js_string_length(string)}]>"
         elif function is not None:
             suffix = f" {function.name_value}" if function.name_value else ""
             description = f"<SharedFunctionInfo{suffix}>"
@@ -628,13 +614,13 @@ def _format_reference(
                 else f"<object_{target.index}>"
             )
         return f"0x{address:012x} {description}"
-    profile_string = _profile_string(reference, profile, snapshot)
+    profile_string = _profile_string(reference, profile, tagged_size, snapshot)
     if profile_string is not None:
         if reference.kind == "root":
             address = _root_address(reference.values[0])
         else:
             address = _root_address(0x20000 + reference.values[1])
-        return f"0x{address:012x} <String[{len(profile_string)}]>"
+        return f"0x{address:012x} <String[{js_string_length(profile_string)}]>"
     if reference.kind == "root" and reference.values:
         index = reference.values[0]
         names = {4: "undefined", 6: "null", 7: "true", 8: "false"}
@@ -684,7 +670,7 @@ def _render_reachable_objects(
     def visit(reference: Reference) -> None:
         target = _target_object(reference, objects)
         if target is None:
-            value = _profile_string(reference, profile, snapshot)
+            value = _profile_string(reference, profile, tagged_size, snapshot)
             if value is not None:
                 render_string(reference, value)
             return
@@ -984,7 +970,7 @@ def parse_disassembly_bytes(
     data: bytes,
     version: str | None = None,
     runtime_variant: str | None = None,
-    snapshot_blob: bytes | None = None,
+    snapshot_blob: bytes | mmap.mmap | None = None,
     payload_offset: int | None = None,
 ) -> ParsedDisassembly:
     profiles = load_profiles()
@@ -1025,7 +1011,7 @@ def parse_disassembly_bytes(
             snapshot = None
             if snapshot_blob is not None:
                 snapshot = ReadOnlySnapshot.parse(
-                    snapshot_blob, profile, tagged_size
+                    snapshot_blob, profile, tagged_size, header.ro_snapshot_checksum
                 )
                 if not header.raw_payload and snapshot.magic != header.magic:
                     raise ValueError(
@@ -1092,16 +1078,11 @@ def parse_disassembly_file(
     snapshot_blob: str | Path | None = None,
     payload_offset: int | None = None,
 ) -> ParsedDisassembly:
-    snapshot_data = (
-        Path(snapshot_blob).read_bytes() if snapshot_blob is not None else None
-    )
-    return parse_disassembly_bytes(
-        Path(path).read_bytes(),
-        version,
-        runtime_variant,
-        snapshot_data,
-        payload_offset,
-    )
+    data = Path(path).read_bytes()
+    if snapshot_blob is None:
+        return parse_disassembly_bytes(data, version, runtime_variant, payload_offset=payload_offset)
+    with Path(snapshot_blob).open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as blob:
+        return parse_disassembly_bytes(data, version, runtime_variant, blob, payload_offset)
 
 
 def disassemble_file(

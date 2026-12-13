@@ -74,6 +74,28 @@ function fallbackFlow(input) {
   return { nullish, falsy, left, right };
 }
 
+function assignFallback(input, source) {
+  let saved;
+  return (saved = input || source.fallbackValue);
+}
+
+function consumeFallback(input, alternate) {
+  let saved;
+  const sum = (saved = input || alternate) + 1;
+  const choice = (saved = input || alternate) ? "yes" : "no";
+  return [sum, saved, choice];
+}
+
+function shortCircuitValues() {
+  const events = [];
+  const source = {
+    get fallbackValue() { events[events.length] = "read-fallback"; return 4; },
+  };
+  const results = [assignFallback(0, source), assignFallback(3, source),
+    consumeFallback(0, 4), consumeFallback(3, 4), consumeFallback(false, 0)];
+  return { events, results };
+}
+
 function logicalAssignmentFlow(input) {
   let defaulted = input;
   const nullish = (defaulted ??= 7);
@@ -165,6 +187,7 @@ globalThis.__semantic_result = {
   combinations,
   assignmentTrue: assignmentFlow(true),
   assignmentFalse: assignmentFlow(false),
+  shortCircuitValues: shortCircuitValues(),
   fallbackZero: fallbackFlow(0),
   fallbackFalse: fallbackFlow(false),
   fallbackNull: fallbackFlow(null),

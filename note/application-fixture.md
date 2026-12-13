@@ -80,83 +80,54 @@ disassembler/decompiler 恢复，再分别执行源码和恢复结果。可用 `
 vm 执行限时 2 秒，Python 子进程限时 8 秒，串行运行。
 该 vm 只用于自写 fixture 和恢复代码的验证，不是运行不可信应用的安全沙箱。
 
-## 匹配 Electron 的实测
+## 跨版本实测
 
-2026-10-02 使用本地已有的官方 Electron **35.7.5**，实际 V8 为
-**13.4.114.21-electron.0**。同一个 executable 编译 cache、执行原源码和恢复代码：
+2026-12-13 在 Linux x64 上运行。每行由同一运行时编译样例、执行源码和执行恢复代码。
+每份缓存都解析出 65 个 BytecodeArray，完整文件通过语法检查，没有 WARNING。
+
+| 运行时 | 实际 V8 | tagged 字节 | 快照 | 完整 / 隔离 |
+| --- | --- | ---: | --- | --- |
+| Node 18.20.8 | `10.2.154.26-node.39` | 8 | 内嵌，旧格式 | 11/11，11/11 |
+| Node 20.20.2 | `11.3.244.8-node.38` | 8 | 内嵌，旧格式 | 11/11，11/11 |
+| Node 22.17.0 | `12.4.254.21-node.26` | 8 | 内嵌，RO `0xf23585ad` | 11/11，11/11 |
+| Node 24.7.0 | `13.6.233.10-node.26` | 8 | 内嵌，RO `0xd31c4342` | 11/11，11/11 |
+| Electron 35.7.5 | `13.4.114.21-electron.0` | 4 | context，RO `0x4e6b3214` | 11/11，11/11 |
+
+### Node
+
+```bash
+NODE="$HOME/.nvm/versions/node/v22.17.0/bin/node"
+uv run python tests/run_application_fixture.py \
+  --node "$NODE" --snapshot-blob "$NODE" \
+  --out tests/decomp_rounds/out/taskboard-node-22.17.0
+```
+
+`--node` 指定会执行的可信运行时。`--snapshot-blob` 是离线解析器只读映射的文件。
+切换 Node 时两个参数都要换。旧格式没有 RO checksum，使用完整 Node 版本、已校准的
+页起点与快照区 SHA-256，具体限制见[生成资产](generated-assets.md)。
+
+不传快照可分离只读引用带来的差异。例如 Node 18、20 的无快照对照分别是 6/11、3/11，
+未解析的 `size`、`status` 和单字符分隔符会直接影响运行结果。
+
+### Electron
 
 ```bash
 ELECTRON_DIR=/home/aynakeya/workspace/tmp/v8test/electron-cache/v35.7.5-linux-x64
 ELECTRON_RUN_AS_NODE=1 uv run python tests/run_application_fixture.py \
   --node "$ELECTRON_DIR/electron" \
   --snapshot-blob "$ELECTRON_DIR/v8_context_snapshot.bin" \
-  --out tests/decomp_rounds/out/taskboard-electron-35-numeric-literals
+  --out tests/decomp_rounds/out/taskboard-electron-35.7.5
 ```
 
-这份 cache 的 read-only checksum 为 `0x4e6b3214`，与 `v8_context_snapshot.bin`
-匹配。该 release 的 `snapshot_blob.bin` 为 `0xa151feb8`，实际尝试会被拒绝；
-不能只看文件名或相同版本号就认为可以互换。
+该发行版的 `snapshot_blob.bin` 校验和是 `0xa151feb8`，与缓存不符。文件名、发行版
+相同都不足以证明可以互换。其他应用请按各自缓存选择快照。
 
-共解析出 **65 个 BytecodeArray**。原始源码的 11 个场景均成功，完整恢复文件仍被
-派生类中的非法 `this = ...` 阻断，完整应用为 **0/11**；隔离子系统为 **7/11**：
+## 如何使用结果
 
-| 结果 | 场景 | 当前证据 |
-| --- | --- | --- |
-| 行为一致 | parser、workflow、transactions、selection、plugins、iterators、classes | 结果、异常处理结果和记录到结果中的副作用顺序一致；任务数组物化和回滚已恢复 |
-| 语法错误 | advanced_classes | `this = r6` 等非法赋值；派生构造、super、字段初始化仍未恢复 |
-| 运行错误 | generators | `CreateJSGeneratorObject` 未定义，yield 状态机尚未恢复 |
-| 运行错误 | async | `AsyncFunctionEnter` 未定义，await/resume 尚未恢复 |
-| 运行错误 | codec | 数值/稀疏数组已恢复；`GetTemplateObject` 仍有 WARNING，读取模板的 `raw[0]` 失败，BigInt 常量也尚未解码 |
+先看 `report.json` 中首个差异路径，按涉及的语言行为缩小到[语义样例](semantic-fixtures.md)。
+例如 `iterators` 检查提前退出与关闭次序，`advanced_classes` 检查实例、私有字段和
+派生构造器，`codec` 检查模板对象与大整数。必要时保留显式控制流，不能用删掉异常
+路径或替换返回值的方式通过比较。
 
-Node **24.7.0 / 13.6.233.10-node.26** 的无 snapshot 对照也已运行。该输入中的
-`.push`、`.toLowerCase` 等来自 RO heap，缺少对应 snapshot 时保留占位符，不能把
-这些错误全部归咎于 decompiler。Electron 的匹配 snapshot 对照就是为了排除这类干扰。
-
-## 本轮已修复
-
-从完整应用提取独立可复现问题，修复后固定到小型语义测试：
-
-1. `catch ({ code, message })` 的内部 `.catch` 被当作变量名打印。现在使用合法的
-   scope 派生名称，不直接透传内部名称；覆盖 V8 10.2、11.3、12.4、13.6。
-2. `let next = 0; return { next() { return ++next; } }` 的方法临时变量与捕获变量
-   重名。现在分配临时方法名时避开已知 lexical 名称，保留真实方法 `.name`；
-   覆盖 V8 10.2、13.6。
-3. 字符串 switch 的后续 case 错误进入 default。未能结构化的剩余跳转现在回到
-   显式 CFG dispatch，不把它当作可忽略注释。真实 cache 覆盖 case、default、
-   fallthrough 和输入类型，另有 Constant 分支的执行测试。
-4. `ToNumber`、`Negate` 和 `CreateArrayFromIterable` 直接恢复原生一元运算和数组
-   spread；覆盖 Symbol/BigInt、负零、转换顺序、稀疏数组物化、iterator getter 和异常。
-   四个 V8 大版本的真实 cache 均通过；原来失败的 workflow 和 transactions 现在一致。
-5. 修复两处后处理误删：`...ACCU` 未被识别为读取，以及短路分支之外仍使用的比较结果。
-   另修复 Node 20.20.2 root 回移引起的 `next`/`resolve` 错位，使用官方源码生成的
-   精确版本布局。生成入口、版本与产物记录见[生成资产](generated-assets.md)。
-6. 补齐 HeapNumber/FixedDoubleArray 与重复 serializer 引用，区分空洞、undefined、
-   负零和非有限数。独立的 `numeric-literals` fixture 在 V8 10.2/11.3/12.4/13.6
-   的 Node cache 上行为一致；另由此 Electron 编译、加载匹配 context snapshot、
-   执行源码和恢复代码，4 字节 tagged 布局也通过。诊断产物在
-   `tests/decomp_rounds/out/numeric-literals-electron-35/`。这个独立成功不代表 codec
-   的模板和 BigInt 已经支持。
-
-对应测试入口：
-
-```bash
-uv run python -m unittest discover -s tests -p test_semantic_equivalence.py
-uv run python -m unittest discover -s tests -p test_application_fixture.py
-```
-
-第二条测试验证原始应用与观察器契约，不表示反编译后的完整应用已经通过。
-
-## 接下来的优先级
-
-1. **P1：派生类与 lexical this。** 首先不能输出非法赋值，再根据对象图和实际
-   bytecode 恢复 super/初始化语义，不能把 `this = ...` 直接删掉。
-2. **P1：generator 与 async。** 分别恢复 suspension/resume/completion，保留
-   return/throw/finally 次序；不能添加返回 undefined 的假 helper 来绕过错误。
-3. **P1：模板对象与 BigInt 常量。** 恢复 raw/cooked 数组、冻结状态、同一调用点的
-   身份及不同调用点的区别。BigInt 必须从源码布局恢复，不经 Number 中转；
-   不根据某一版本中的偏移或对象编号跨版本猜测。
-4. **P2：可读性。** 正确性稳定后，把显式 dispatch 恢复成原生 switch/for-of/try，
-   最后考虑变量命名；业务用途猜测和混淆字符串解码仍不属于 fidelity decompiler。
-
-这组样例是后续改进的输入，不要求一次铺满全部版本矩阵。先修明确根因、通过对应
-小型行为测试，再选择旧/新大版本缓存；涉及 Electron RO 对象时保留匹配 snapshot 对照。
+`tests/test_application_fixture.py` 只验证原始应用与观察器契约。反编译的完整行为
+由上面的命令验证，结果只覆盖列出的场景与运行时组合。

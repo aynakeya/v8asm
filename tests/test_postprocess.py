@@ -6,7 +6,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 from decompiler.recovery.propagation import simplify_lines
-from decompiler.recovery.common import _compact_compound_assignments
 from decompiler.recovery.calls import (
     _fold_adjacent_bound_method_calls,
     _rewrite_bound_method_calls,
@@ -53,7 +52,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         simplified = simplify_lines(lines, recover_structures=True)
 
-        self.assertEqual(simplified, lines)
+        self.assertEqual(simplified, ["ACCU = (r6 == -1)", "if (ACCU) goto offset_379"])
 
     def test_preserves_string_accu_load_used_by_next_accu_assignment(self) -> None:
         lines = [
@@ -66,7 +65,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         self.assertEqual(simplified, lines)
 
-    def test_drops_redundant_empty_else_truthy_guard(self) -> None:
+    def test_preserves_getter_reads_and_unresolved_conditional_jump(self) -> None:
         lines = [
             "if (!truthy(arg0.hasUnsaved)) {",
             "}",
@@ -83,16 +82,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         simplified = simplify_lines(lines, recover_structures=True)
 
-        self.assertEqual(
-            simplified,
-            [
-                "try {",
-                '  console.record("recoverWindow")',
-                "} catch (e) {",
-                "  throw e",
-                "}",
-            ],
-        )
+        self.assertEqual(simplified, lines)
 
     def test_preserves_unused_context_slot_call_without_accu(self) -> None:
         lines = [
@@ -126,14 +116,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         simplified = simplify_lines(lines, recover_structures=True)
 
-        self.assertEqual(
-            simplified,
-            [
-                "r13 = String(r4)",
-                'r13 += ":"',
-                "return (r13 + String(r3))",
-            ],
-        )
+        self.assertEqual(simplified, ['return (String(r4) + ":" + String(r3))'])
 
     def test_compacts_concat_accu_return(self) -> None:
         lines = [
@@ -229,7 +212,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         self.assertEqual(
             simplified,
-            ['r13 += String(((r8.ok === false) ? "bad" : "ok"))'],
+            ["r8.ok", 'r13 += String((r8.ok === false ? "bad" : "ok"))'],
         )
 
     def test_keeps_two_explicit_calls_before_assignment(self) -> None:
@@ -608,18 +591,6 @@ class SimplifyLinesTests(unittest.TestCase):
 
         self.assertEqual(simplified, ['r3 = collect("x", ...r0)'])
 
-    def test_compacts_compound_assignment_with_saved_old_value(self) -> None:
-        lines = [
-            "ACCU = item",
-            "ACCU = (r0 + ACCU)",
-            "r27 = r0",
-            "r0 = ACCU",
-        ]
-
-        simplified = _compact_compound_assignments(lines)
-
-        self.assertEqual(simplified, ["r0 += item"])
-
     def test_collapses_accu_store_return(self) -> None:
         lines = [
             "ACCU = calc(1, 2, 3)",
@@ -647,27 +618,6 @@ class SimplifyLinesTests(unittest.TestCase):
                 "if (!(r5 === 0)) {",
                 "  throw r4",
                 "}",
-            ],
-        )
-
-    def test_names_async_reject_handler_exception(self) -> None:
-        lines = [
-            "return _AsyncFunctionResolve(r0, r5)",
-            "r5 = ACCU",
-            "// SetPendingMessage",
-            "r4 = r0",
-            "return _AsyncFunctionReject(r0, r5)",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "return _AsyncFunctionResolve(r0, r5)",
-                "r5 = async_reject_exception",
-                "// SetPendingMessage",
-                "return _AsyncFunctionReject(r0, r5)",
             ],
         )
 
@@ -1021,7 +971,7 @@ class SimplifyLinesTests(unittest.TestCase):
 
         simplified = simplify_lines(lines, recover_structures=True)
 
-        self.assertIn("  ACCU = r2.city", simplified)
+        self.assertEqual(simplified, ["return (!(isNullish(ACCU)) ? r2.city : undefined)"])
 
     def test_compacts_accu_binary_saved_old_value_return(self) -> None:
         lines = [
@@ -1190,138 +1140,6 @@ class SimplifyLinesTests(unittest.TestCase):
         self.assertEqual(
             simplified,
             ["globalThis.result = { output, current: counter.read() }"],
-        )
-
-    def test_strips_for_of_state_initializers(self) -> None:
-        lines = [
-            "ACCU = false",
-            "r6 = false",
-            "ACCU = HOLE",
-            "r9 = HOLE",
-            "r10 = context",
-            "for (const item of arg0) {",
-            "  r0 += item",
-            "}",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "for (const item of arg0) {",
-                "  r0 += item",
-                "}",
-            ],
-        )
-
-    def test_strips_for_of_recovery_noise_inside_loop_body(self) -> None:
-        lines = [
-            "for (const item of arg0) {",
-            "  ACCU = item",
-            "  r22 = false",
-            "  for (const item1 of item) {",
-            "    ACCU = item1",
-            "    if (item1 > 0) {",
-            "      r0 += item1",
-            "    }",
-            "  }",
-            "}",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "for (const item of arg0) {",
-                "  for (const item1 of item) {",
-                "    if (item1 > 0) {",
-                "      r0 += item1",
-                "    }",
-                "  }",
-                "}",
-            ],
-        )
-
-    def test_keeps_for_of_accu_move_when_accu_is_used(self) -> None:
-        lines = [
-            "for (const item of arg0) {",
-            "  ACCU = item",
-            "  if (truthy(ACCU)) {",
-            "    r0 += item",
-            "  }",
-            "}",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "for (const item of arg0) {",
-                "  ACCU = item",
-                "  if (truthy(ACCU)) {",
-                "    r0 += item",
-                "  }",
-                "}",
-            ],
-        )
-
-    def test_renames_for_of_loop_var_when_source_uses_same_name(self) -> None:
-        lines = [
-            "for (const item of arg0) {",
-            "  for (const item of item) {",
-            "    if (item > 0) {",
-            "      r0 += item",
-            "    }",
-            "  }",
-            "}",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "for (const item of arg0) {",
-                "  for (const item1 of item) {",
-                "    if (item1 > 0) {",
-                "      r0 += item1",
-                "    }",
-                "  }",
-                "}",
-            ],
-        )
-
-    def test_rewrites_iterator_result_value_to_for_of_item(self) -> None:
-        lines = [
-            "ACCU = GetIterator(arg0)",
-            "r1 = GetIterator(arg0)",
-            "ACCU = r1.next",
-            "r2 = r1.next",
-            "ACCU = false",
-            "while (!(truthy(ACCU))) {",
-            "  r3 = __v8_call(r2, r1)",
-            "  if (!(truthy(ACCU))) {",
-            "    r4 = r3",
-            "    r0[r5] = r3.value",
-            "    r5 += 1",
-            "  }",
-            "}",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "ACCU = false",
-                "for (const item of arg0) {",
-                "  r0[r5] = item",
-                "  r5 += 1",
-                "}",
-            ],
         )
 
     def test_compacts_object_values_spread_array_builder(self) -> None:
@@ -1547,6 +1365,7 @@ class SimplifyLinesTests(unittest.TestCase):
             "  ACCU = 0",
             "}",
             "r14 = ACCU",
+            "return [r14, r13]",
         ]
 
         simplified = simplify_lines(lines, recover_structures=True)
@@ -1795,23 +1614,6 @@ class SimplifyLinesTests(unittest.TestCase):
                 "if (!(truthy(ACCU))) {",
                 '  return ("bad:" + String(arg0))',
                 "}",
-            ],
-        )
-
-    def test_inlines_generator_resume_mode_into_smi_switch_comment(self) -> None:
-        lines = [
-            "ACCU = _GeneratorGetResumeMode(r0)",
-            "// SwitchOnSmiNoFeedback ACCU [3], [2], [0] { 0: @39, 1: @36 }",
-            "throw r1",
-        ]
-
-        simplified = simplify_lines(lines, recover_structures=True)
-
-        self.assertEqual(
-            simplified,
-            [
-                "// SwitchOnSmiNoFeedback _GeneratorGetResumeMode(r0) [3], [2], [0] { 0: @39, 1: @36 }",
-                "throw r1",
             ],
         )
 

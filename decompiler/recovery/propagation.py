@@ -67,7 +67,8 @@ def simplify_lines(lines: List[str], recover_structures: bool = False) -> List[s
             continue
 
         if (
-            stripped.startswith(("if ", "while ", "goto ", "loop goto ", "return ", "throw "))
+            stripped.startswith(("if ", "while ", "for ", "switch ", "case ", "default:",
+                                 "goto ", "loop goto ", "return ", "throw "))
             or stripped.startswith(("// goto ", "// loop goto "))
             or stripped == "}"
             or stripped == "else {"
@@ -144,7 +145,7 @@ def simplify_lines(lines: List[str], recover_structures: bool = False) -> List[s
             continue
 
         m_assignment = re.match(r"^(.+?)\s*=\s*(.+)$", stripped)
-        if m_assignment and not stripped.startswith(("if ", "while ", "for ")):
+        if m_assignment and not stripped.startswith(("if ", "while ", "for ", "switch ")):
             target, expr = m_assignment.groups()
             if target.rstrip().endswith(("+", "-", "*", "/", "%", "!", "<", ">", "=")):
                 simplified.append(f"{prefix}{target}= {replace_tokens(expr.strip())}")

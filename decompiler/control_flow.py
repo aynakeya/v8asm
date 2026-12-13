@@ -2,6 +2,7 @@
 
 from .cfg import build_basic_blocks
 from .objects import V8Smi, V8String
+from .statements import indent_lines
 from .utils import parse_jump_target
 
 
@@ -16,7 +17,7 @@ def switch_targets(translator, instruction):
     return targets
 
 
-def render_dispatch(translator, instructions):
+def render_dispatch(translator, instructions, *, generator=None):
     entries = translator.bytecode.handler_entries
     leaders = set()
     switches = {}
@@ -26,7 +27,7 @@ def render_dispatch(translator, instructions):
         if item.mnemonic == "SwitchOnSmiNoFeedback":
             switches[item.offset] = switch_targets(translator, item)
             leaders.update(switches[item.offset].values())
-        if item.mnemonic in {"SwitchOnSmiNoFeedback", "Return", "Throw", "ReThrow"}:
+        if item.mnemonic in {"SwitchOnSmiNoFeedback", "Return", "Throw", "ReThrow", "YieldResult"}:
             if index + 1 < len(instructions):
                 leaders.add(instructions[index + 1].offset)
     blocks = build_basic_blocks(instructions, leaders)
@@ -43,8 +44,9 @@ def render_dispatch(translator, instructions):
             raise ValueError(f"unresolved control-flow target {target}")
         return [f"{indent}{pc} = {target};", f"{indent}continue dispatch;"]
 
-    output = ["  // Explicit control flow preserves exception completion and nested jumps.",
-              f"  let {pc} = {blocks[0].start};", "  dispatch: while (true) {", f"    switch ({pc}) {{"]
+    preamble = ["  // Explicit control flow preserves exception completion and nested jumps.",
+                f"  let {pc} = {blocks[0].start};"]
+    output = ["  dispatch: while (true) {", f"    switch ({pc}) {{"]
     for index, block in enumerate(blocks):
         output.append(f"    case {block.start}: {{")
         active = [entry for entry in entries if entry.start <= block.start < entry.end]
@@ -55,7 +57,9 @@ def render_dispatch(translator, instructions):
         term = block.instructions[-1]
         target = parse_jump_target(term)
         next_offset = blocks[index + 1].start if index + 1 < len(blocks) else None
-        if term.mnemonic.startswith("JumpIf"):
+        if term.mnemonic == "YieldResult":
+            lines.extend([f"      {pc} = {next_offset};", "      return ACCU;"])
+        elif term.mnemonic.startswith("JumpIf"):
             condition = translator.branch_expression(term, taken=True)
             if condition is None:
                 raise ValueError(f"unsupported branch condition {term.mnemonic}")
@@ -86,4 +90,9 @@ def render_dispatch(translator, instructions):
             output.extend(lines)
         output.append("    }")
     output.extend(["    }", "  }"])
-    return output
+    if generator:
+        # Registers and the program counter live across calls to the delegate.
+        prefix = "async " if generator == "async" else ""
+        preamble.append(f"  return yield* __v8_generator({prefix}(__v8_mode, __v8_input) => {{")
+        return [*preamble, *indent_lines(output), "  });"]
+    return [*preamble, *output]

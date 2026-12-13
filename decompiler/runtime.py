@@ -45,6 +45,14 @@ function delete_property_strict(object, key) {
   return delete object[key];
 }
 function create_array_literal(v) { return Array.isArray(v) ? v.slice() : []; }
+const __v8_templates = new Map();
+function get_template_object(site, raw, cooked) {
+  if (!__v8_templates.has(site)) {
+    Object.defineProperty(cooked, "raw", { value: Object.freeze(raw) });
+    __v8_templates.set(site, Object.freeze(cooked));
+  }
+  return __v8_templates.get(site);
+}
 function create_object_literal(v) { return v && typeof v === "object" ? { ...v } : {}; }
 function create_closure(fn) { return typeof fn === "function" ? fn : function () { return undefined; }; }
 function create_unmapped_arguments() {
@@ -59,7 +67,83 @@ function pushContext(v) {
   context = v;
   return prev;
 }
-function GetIterator(v) { return v[Symbol.iterator](); }
+function GetIterator(v) {
+  const iterator = v[Symbol.iterator]();
+  if (!isJSReceiver(iterator)) throw new TypeError("Result of the Symbol.iterator method is not an object");
+  return iterator;
+}
+function CreateAsyncFromSyncIterator(iterator) {
+  if (!isJSReceiver(iterator)) throw new TypeError("Iterator is not an object");
+  const next = iterator.next;
+  async function step(kind, args) {
+    const method = kind === "next" ? next : iterator[kind];
+    if (kind !== "next" && isNullish(method)) {
+      if (kind === "return") return { value: args[0], done: true };
+      const close = iterator.return;
+      if (!isNullish(close)) {
+        const result = __v8_call(close, iterator);
+        if (!isJSReceiver(result)) ThrowIteratorResultNotAnObject(result);
+      }
+      ThrowThrowMethodMissing();
+    }
+    const result = Reflect.apply(method, iterator, args);
+    if (!isJSReceiver(result)) ThrowIteratorResultNotAnObject(result);
+    const done = !!result.done;
+    return { value: await result.value, done };
+  }
+  return {
+    next(...args) { return step("next", args); },
+    return(...args) { return step("return", args); },
+    throw(...args) { return step("throw", args); },
+  };
+}
+function __v8_generator(resume) {
+  return {
+    [Symbol.iterator]() { return this; },
+    [Symbol.asyncIterator]() { return this; },
+    next(value) { return resume(0, value); },
+    return(value) { return resume(1, value); },
+    throw(error) { return resume(2, error); },
+  };
+}
+function ThrowThrowMethodMissing() {
+  throw new TypeError("The iterator does not provide a 'throw' method.");
+}
+function ThrowSymbolAsyncIteratorInvalid() {
+  throw new TypeError("Result of the Symbol.asyncIterator method is not an object");
+}
+function* ForInEnumerate(object) {
+  for (const key in object) yield key;
+}
+function InternalSetPrototype(object, prototype) {
+  if (prototype === null || isJSReceiver(prototype)) Object.setPrototypeOf(object, prototype);
+  return object;
+}
+const __v8_initializers = new WeakMap();
+function ThrowStaticPrototypeError() {
+  throw new TypeError("Classes may not have a static property named 'prototype'");
+}
+function CreatePrivateNameSymbol(name) {
+  const values = new WeakMap();
+  return {
+    initialize(receiver, value) {
+      if (values.has(receiver)) throw new TypeError("Cannot initialize " + name + " twice");
+      values.set(receiver, value);
+    },
+    get(receiver) {
+      if (!values.has(receiver)) throw new TypeError("Cannot read private member " + name);
+      return values.get(receiver);
+    },
+    set(receiver, value) {
+      if (!values.has(receiver)) throw new TypeError("Cannot write private member " + name);
+      values.set(receiver, value);
+    },
+    has(receiver) {
+      if (!isJSReceiver(receiver)) throw new TypeError("Invalid private member receiver");
+      return values.has(receiver);
+    },
+  };
+}
 function DeclareGlobals() { return undefined; }
 function checked_lexical(value, name) {
   if (value === HOLE) {
